@@ -1,0 +1,577 @@
+#!/usr/bin/env python3
+"""
+Mac + Windows 单屏软 KVM 远程诊断日志接收器（v3 安全加固版，运行在 Mac 端）
+- 仅绑定本机回环 (127.0.0.1) 与当前活动局域网私有地址（或 KVM_LOG_BIND 指定地址），默认拒绝公网来源
+- 所有敏感端点 (GET /, GET /latest, POST /upload) 强制随机 Token 鉴权（hmac.compare_digest）
+- GET /health 仅返回最小健康状态，不暴露路径或配置
+- 严格校验 Content-Length（非数字 / 负数 / 过大拒绝）、请求超时、并发上限、线程锁 + 原子文件替换
+- 自动合并 Mac 端 Deskflow / BetterDisplay / 切屏日志 / 服务健康状态，保存权限 0600，保留最近 20 份归档
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import hmac
+import html
+import http.server
+import ipaddress
+import json
+import os
+import pathlib
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+
+DF_DIR = pathlib.Path.home() / "Library/Deskflow"
+MANIFEST_PATH = DF_DIR / "kvm-manifest.json"
+OUT_DIR = DF_DIR / "diagnostics"
+WIN_LATEST = OUT_DIR / "latest-win.txt"
+FULL_LATEST = OUT_DIR / "latest-report.txt"
+SWITCH_LOG = DF_DIR / "logs/switch-to-win.log"
+LEGACY_SWITCH_LOG = pathlib.Path("/tmp/deskflow-switch-to-win.log")
+
+MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+REQUEST_TIMEOUT_SEC = 10
+MAX_CONCURRENT_REQUESTS = 4
+
+# 严格白名单：仅允许 Windows 端热更新拉取以下托管脚本与引导配置，杜绝目录穿越
+ALLOWED_BUNDLE_FILES = (
+    "setup-win.ps1",
+    "win-templates/switch-to-mac.vbs",
+    "win-templates/send-logs-to-mac.ps1",
+    "win-templates/update-from-mac.ps1",
+    "win-bootstrap.json",
+)
+
+_WRITE_LOCK = threading.Lock()
+_REQ_SEM = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+
+
+def ensure_secure_dir(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+
+def atomic_write_text(dest: pathlib.Path, content: str, mode: int = 0o600) -> None:
+    ensure_secure_dir(dest.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(dest.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        os.chmod(tmp_path, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def load_manifest() -> dict:
+    if not MANIFEST_PATH.exists():
+        return {}
+    try:
+        return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def resolve_token_and_port() -> tuple[str, int]:
+    manifest = load_manifest()
+    port_raw = os.environ.get("KVM_LOG_PORT") or str(manifest.get("log_port", 24899))
+    try:
+        port = int(port_raw)
+        if not (1024 <= port <= 65535):
+            raise ValueError
+    except ValueError:
+        port = 24899
+
+    token = os.environ.get("KVM_LOG_TOKEN", "").strip() or str(manifest.get("log_token", "")).strip()
+    if not token:
+        # 拒绝退回硬编码弱口令：自动生成随机 token 并写回 manifest（仅本人可读）
+        token = secrets.token_hex(24)
+        manifest["log_token"] = token
+        manifest["log_port"] = port
+        atomic_write_text(MANIFEST_PATH, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", mode=0o600)
+        sys.stderr.write(f"[INFO] Generated new random log token in {MANIFEST_PATH}\n")
+    return token, port
+
+
+def is_private_or_loopback(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def detect_default_lan_ip() -> str:
+    try:
+        r = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True, timeout=3)
+        iface = ""
+        for line in r.stdout.splitlines():
+            if "interface:" in line:
+                iface = line.split("interface:", 1)[1].strip()
+                break
+        if iface:
+            ip_r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
+            ip = ip_r.stdout.strip()
+            if ip and is_private_or_loopback(ip):
+                return ip
+    except Exception:
+        pass
+    for iface in ("en0", "en1"):
+        try:
+            ip_r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
+            ip = ip_r.stdout.strip()
+            if ip and is_private_or_loopback(ip):
+                return ip
+        except Exception:
+            pass
+    return ""
+
+
+def run_cmd(cmd: list[str], timeout: int = 5) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        return out.strip()
+    except Exception as e:
+        return f"(error: {e})"
+
+
+def collect_mac_snapshot() -> str:
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    manifest = load_manifest()
+    parts = [f"========== MAC DIAGNOSTICS ({now}) =========="]
+    parts.append(f"Host: {socket.gethostname()} | DefaultLAN: {detect_default_lan_ip() or '(none)'}")
+
+    parts.append("\n--- [Mac] Deskflow Processes & Port 24800 ---")
+    parts.append(run_cmd(["pgrep", "-fl", "Deskflow|deskflow"]) or "(none)")
+    parts.append(run_cmd(["lsof", "-nP", "-iTCP:24800"]) or "(port 24800 not open)")
+
+    parts.append("\n--- [Mac] BetterDisplay Identifiers & External DDC ---")
+    bd = "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
+    if os.path.exists(bd):
+        ids_raw = run_cmd([bd, "get", "-identifiers"])
+        parts.append(ids_raw[:1500] if ids_raw else "(empty)")
+        try:
+            items = json.loads("[" + ids_raw + "]") if ids_raw and not ids_raw.startswith("[") else json.loads(ids_raw or "[]")
+            for d in items:
+                if d.get("deviceType") == "Display" and d.get("originalName") != "Color LCD":
+                    uid = str(d.get("UUID", ""))
+                    did = str(d.get("displayID", ""))
+                    selector = f"-UUID={uid}" if uid else (f"-displayID={did}" if did else "")
+                    if selector:
+                        cur = run_cmd([bd, "get", selector, "-vcp=inputSelect", "-ddc"])
+                        parts.append(
+                            f"External Display {d.get('name')} (UUID={uid}, ID={did}) VCP 0x60 current={cur}"
+                        )
+        except Exception as e:
+            parts.append(f"(parse err: {e})")
+    else:
+        parts.append("BetterDisplay not installed")
+
+    parts.append("\n--- [Mac] Switch-to-Win Script Log (last 40 lines) ---")
+    if SWITCH_LOG.exists():
+        parts.append("\n".join(SWITCH_LOG.read_text(errors="ignore").splitlines()[-40:]))
+    elif LEGACY_SWITCH_LOG.exists():
+        parts.append("\n".join(LEGACY_SWITCH_LOG.read_text(errors="ignore").splitlines()[-40:]))
+    else:
+        parts.append("(no log yet)")
+
+    parts.append("\n--- [Mac] Deskflow File Log (last 60 lines) ---")
+    df_log = DF_DIR / "deskflow.log"
+    parts.append("\n".join(df_log.read_text(errors="ignore").splitlines()[-60:]) if df_log.exists() else "(file logging empty)")
+
+    parts.append("\n--- [Mac] Deskflow.conf & deskflow-server.conf ---")
+    for fn in ("Deskflow.conf", "deskflow-server.conf"):
+        p = DF_DIR / fn
+        parts.append(f"[{fn}]\n" + (p.read_text(errors="ignore") if p.exists() else "(missing)"))
+
+    parts.append("\n--- [Mac] Manifest (redacted) ---")
+    safe_manifest = {k: ("***" if "token" in k.lower() else v) for k, v in manifest.items()}
+    parts.append(json.dumps(safe_manifest, ensure_ascii=False, indent=2))
+
+    return "\n".join(parts)
+
+
+def get_mac_tls_fingerprint() -> str:
+    pem = DF_DIR / "tls/deskflow.pem"
+    if not pem.exists():
+        return ""
+    try:
+        r = subprocess.run(
+            ["openssl", "x509", "-in", str(pem), "-noout", "-fingerprint", "-sha256"],
+            capture_output=True, text=True, timeout=3,
+        )
+        if r.returncode == 0 and "=" in r.stdout:
+            hx = r.stdout.split("=", 1)[1].strip().replace(":", "").lower()
+            if len(hx) == 64:
+                return f"v2:sha256:{hx}"
+    except Exception:
+        pass
+    return ""
+
+
+def resolve_bundle_dir() -> pathlib.Path | None:
+    manifest = load_manifest()
+    src = str(manifest.get("source_dir", "")).strip()
+    if src:
+        p = pathlib.Path(src).resolve()
+        if (p / "setup-win.ps1").is_file():
+            return p
+    return None
+
+
+def get_bundle_file_bytes(rel_path: str) -> bytes | None:
+    if rel_path not in ALLOWED_BUNDLE_FILES:
+        return None
+    if rel_path == "win-bootstrap.json":
+        manifest = load_manifest()
+        live_ip = detect_default_lan_ip() or str(manifest.get("mac_ip", ""))
+        live_fp = get_mac_tls_fingerprint() or str(manifest.get("mac_tls_fingerprint", ""))
+        bootstrap = {
+            "schema_version": 3,
+            "mac_ip": live_ip,
+            "mac_hostname": str(manifest.get("mac_hostname", "")),
+            "win_name": str(manifest.get("win_name", "win-pc")),
+            "mac_ddc": int(manifest.get("mac_ddc", 17)),
+            "win_ddc": int(manifest.get("win_ddc", 15)),
+            "log_port": int(manifest.get("log_port", 24899)),
+            "log_token": str(manifest.get("log_token", "")),
+            "mac_tls_fingerprint": live_fp,
+        }
+        return (json.dumps(bootstrap, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+    bdir = resolve_bundle_dir()
+    if bdir is None:
+        return None
+    target = (bdir / rel_path).resolve()
+    try:
+        target.relative_to(bdir)
+    except ValueError:
+        return None
+    if not target.is_file():
+        return None
+    return target.read_bytes()
+
+
+def build_bundle_manifest() -> dict | None:
+    bdir = resolve_bundle_dir()
+    if bdir is None:
+        return None
+    files_meta = {}
+    for rel in ALLOWED_BUNDLE_FILES:
+        data = get_bundle_file_bytes(rel)
+        if data is None:
+            return None
+        files_meta[rel] = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+    return {
+        "schema_version": 3,
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "files": files_meta,
+    }
+
+
+def save_combined_report(win_text: str, client_ip: str) -> pathlib.Path:
+    with _WRITE_LOCK:
+        ensure_secure_dir(OUT_DIR)
+        ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        header = (
+            f"Uploaded from Windows ({client_ip}) at "
+            f"{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        )
+        atomic_write_text(WIN_LATEST, header + win_text, mode=0o600)
+
+        mac_text = collect_mac_snapshot()
+        combined = mac_text + "\n\n" + header + win_text + "\n"
+        atomic_write_text(FULL_LATEST, combined, mode=0o600)
+
+        archive = OUT_DIR / f"report-{ts}.txt"
+        atomic_write_text(archive, combined, mode=0o600)
+
+        archives = sorted(OUT_DIR.glob("report-*.txt"))
+        for old in archives[:-20]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+        return archive
+
+
+class ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def make_handler(expected_token: str):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(REQUEST_TIMEOUT_SEC)
+
+        def log_message(self, fmt, *args):
+            sys.stderr.write(
+                f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {self.client_address[0]} {fmt % args}\n"
+            )
+
+        def _send_bytes(self, code: int, body: bytes, content_type: str = "application/json; charset=utf-8"):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _check_client_allowed(self) -> bool:
+            client_ip = self.client_address[0]
+            if not is_private_or_loopback(client_ip):
+                self._send_bytes(403, b'{"error":"forbidden network"}')
+                return False
+            return True
+
+        def _extract_token(self, parsed_url) -> str:
+            hdr = self.headers.get("X-KVM-Token", "").strip()
+            if hdr:
+                return hdr
+            qs = urllib.parse.parse_qs(parsed_url.query)
+            vals = qs.get("token", [])
+            return vals[0].strip() if vals else ""
+
+        def _check_auth(self, parsed_url) -> bool:
+            supplied = self._extract_token(parsed_url)
+            if not supplied or not hmac.compare_digest(supplied, expected_token):
+                self._send_bytes(403, b'{"error":"invalid or missing token"}')
+                return False
+            return True
+
+        def do_GET(self):
+            if not _REQ_SEM.acquire(blocking=False):
+                self._send_bytes(503, b'{"error":"server busy"}')
+                return
+            try:
+                if not self._check_client_allowed():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    self._send_bytes(200, b'{"status":"ok"}')
+                    return
+
+                if parsed.path in ("/", "/latest"):
+                    if not self._check_auth(parsed):
+                        return
+                    if FULL_LATEST.exists():
+                        body = FULL_LATEST.read_text(encoding="utf-8", errors="ignore")
+                    else:
+                        body = (
+                            collect_mac_snapshot()
+                            + "\n\n(尚未收到 Windows 上报的日志，请在 Win 桌面双击【一键上报日志到Mac.bat】)"
+                        )
+                    if parsed.path == "/latest":
+                        self._send_bytes(200, body.encode("utf-8"), "text/plain; charset=utf-8")
+                        return
+                    page = (
+                        "<!doctype html><html><head><meta charset='utf-8'><title>Mac+Win KVM 诊断日志</title>"
+                        "<style>body{font-family:ui-monospace,Menlo,monospace;background:#111;color:#eee;padding:16px}"
+                        "pre{white-space:pre-wrap;word-break:break-word;background:#1c1c1e;padding:16px;border-radius:8px;line-height:1.45}</style>"
+                        "</head><body><h2>Mac + Win KVM 双端诊断日志</h2>"
+                        f"<p>保存路径: {html.escape(str(FULL_LATEST))} · <a style='color:#60a5fa' href='javascript:location.reload()'>刷新</a></p>"
+                        f"<pre>{html.escape(body)}</pre></body></html>"
+                    )
+                    self._send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
+                    return
+
+                if parsed.path == "/bundle/manifest.json":
+                    if not self._check_auth(parsed):
+                        return
+                    bm = build_bundle_manifest()
+                    if bm is None:
+                        self._send_bytes(503, b'{"error":"bundle source not configured or incomplete"}')
+                        return
+                    self._send_bytes(200, json.dumps(bm, ensure_ascii=False, indent=2).encode("utf-8"))
+                    return
+
+                if parsed.path.startswith("/bundle/file/"):
+                    if not self._check_auth(parsed):
+                        return
+                    rel = urllib.parse.unquote(parsed.path[len("/bundle/file/"):])
+                    data = get_bundle_file_bytes(rel)
+                    if data is None:
+                        self._send_bytes(404, b'{"error":"bundle file not found"}')
+                        return
+                    digest = hashlib.sha256(data).hexdigest()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("X-Content-SHA256", digest)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+
+                self._send_bytes(404, b'{"error":"not found"}')
+            finally:
+                _REQ_SEM.release()
+
+        def do_POST(self):
+            if not _REQ_SEM.acquire(blocking=False):
+                self._send_bytes(503, b'{"error":"server busy"}')
+                return
+            try:
+                if not self._check_client_allowed():
+                    return
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path != "/upload":
+                    self._send_bytes(404, b'{"error":"not found"}')
+                    return
+                if not self._check_auth(parsed):
+                    return
+
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_bytes(411, b'{"error":"missing Content-Length"}')
+                    return
+                try:
+                    length = int(raw_len.strip())
+                except ValueError:
+                    self._send_bytes(400, b'{"error":"invalid Content-Length"}')
+                    return
+                if length <= 0:
+                    self._send_bytes(400, b'{"error":"empty or negative Content-Length"}')
+                    return
+                if length > MAX_BODY_BYTES:
+                    self._send_bytes(413, b'{"error":"payload too large"}')
+                    return
+
+                try:
+                    payload = self.rfile.read(length)
+                except socket.timeout:
+                    self._send_bytes(408, b'{"error":"request timeout"}')
+                    return
+                if len(payload) != length:
+                    self._send_bytes(400, b'{"error":"incomplete request body"}')
+                    return
+
+                raw_text = payload.decode("utf-8", errors="replace")
+                archive = save_combined_report(raw_text, self.client_address[0])
+                resp = {"status": "ok", "saved": archive.name}
+                self._send_bytes(200, json.dumps(resp, ensure_ascii=False).encode("utf-8"))
+            finally:
+                _REQ_SEM.release()
+
+    return Handler
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Mac + Win KVM hardened diagnostic log receiver")
+    parser.add_argument("--bind", default=os.environ.get("KVM_LOG_BIND", ""), help="Bind address (default: 127.0.0.1 + active LAN IP)")
+    parser.add_argument("--port", type=int, default=0, help="Listen port (default from env/manifest or 24899)")
+    args = parser.parse_args()
+
+    token, manifest_port = resolve_token_and_port()
+    port = args.port if (1024 <= args.port <= 65535) else manifest_port
+    ensure_secure_dir(OUT_DIR)
+
+    handler_cls = make_handler(token)
+    servers: dict[str, ReusableThreadingHTTPServer] = {}
+    servers_lock = threading.Lock()
+
+    def bind_addr(addr: str) -> bool:
+        with servers_lock:
+            if addr in servers:
+                return True
+            try:
+                srv = ReusableThreadingHTTPServer((addr, port), handler_cls)
+            except OSError as e:
+                sys.stderr.write(f"[WARN] Failed to bind {addr}:{port}: {e}\n")
+                return False
+            servers[addr] = srv
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            print(f"[OK] KVM Log Collector listening on http://{addr}:{port}", flush=True)
+            return True
+
+    def unbind_addr(addr: str) -> None:
+        with servers_lock:
+            srv = servers.pop(addr, None)
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+                print(f"[INFO] Closed stale listener on {addr}:{port}", flush=True)
+            except Exception:
+                pass
+
+    if args.bind:
+        bind_addr(args.bind)
+    else:
+        bind_addr("127.0.0.1")
+        lan_ip = detect_default_lan_ip()
+        if lan_ip and lan_ip != "127.0.0.1":
+            bind_addr(lan_ip)
+
+    if not servers:
+        sys.stderr.write("[ERR] Could not bind any listen address.\n")
+        return 1
+
+    stop_event = threading.Event()
+
+    def _shutdown(_signum, _frame):
+        stop_event.set()
+        with servers_lock:
+            active = list(servers.values())
+        for srv in active:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+
+    # 动态跟踪 DHCP / Wi-Fi 切换，避免绑定 0.0.0.0 又能自动适配局域网 IP 变化
+    while not stop_event.is_set():
+        stop_event.wait(30.0)
+        if stop_event.is_set() or args.bind:
+            continue
+        cur_lan = detect_default_lan_ip()
+        with servers_lock:
+            existing_non_loop = [a for a in servers if a != "127.0.0.1"]
+        if cur_lan and cur_lan != "127.0.0.1":
+            for old_ip in existing_non_loop:
+                if old_ip != cur_lan:
+                    unbind_addr(old_ip)
+            bind_addr(cur_lan)
+
+    with servers_lock:
+        for srv in list(servers.values()):
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        servers.clear()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,16 @@
+# 运行期本机敏感配对文件（含随机 Token、局域网 IP 与 TLS 指纹，严禁提交）
+win-bootstrap.json
+kvm-manifest.json
+win-install-cmd.txt
+
+# 诊断与日志输出
+win-kvm-diag.txt
+*.log
+*.bak.*
+
+# 系统与 Python 缓存
+.DS_Store
+Thumbs.db
+__pycache__/
+*.py[cod]
+.env

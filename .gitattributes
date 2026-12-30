@@ -1,0 +1,11 @@
+# 确保跨平台克隆后各脚本行尾符严格一致（避免 Git autocrlf 破坏 Bash / PowerShell / Batch）
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+LICENSE text eol=lf
+
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.vbs text eol=crlf
