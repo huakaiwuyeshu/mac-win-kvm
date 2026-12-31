@@ -1,10 +1,10 @@
-# Mac + Windows 单屏软 KVM 一键部署套件（v3.2）
+# Mac + Windows 单屏软 KVM 一键部署套件（v3.3）
 
 一套让 **Mac + Windows 主机共用 1 台外接显示器 + 1 套键鼠** 的纯软件 KVM 自动化部署与运维套件——无需额外购买硬件 KVM 切换器，在 Mac 键盘按一个快捷键即可**同步切换显示器信号源与键鼠控制权**。
 
 核心组合：**Deskflow v1.27.0**（Mac 端默认 `launchd` 无头核心免 GUI 常驻 + Win 端 Service 提权防 UAC 弹窗卡死）+ **`m1ddc` v1.3.4**（Apple Silicon 默认 71KB 零常驻 DDC 切源，约 140ms 切换；Intel/可选回退 BetterDisplay）+ **ControlMyMonitor**（Win 端按需无黑框 DDC 切源）+ **局域网零 fork 热更新与双端诊断日志服务**。
 
-> **Mac 端极简低占用（v3.2）**：仅保留 2 个轻量 `launchd` 服务（`deskflow-core` ~12MB + `mac-log-server` ~14MB，合计约 **26MB**），彻底免除 BetterDisplay（~81MB）与 Deskflow Qt6 GUI（~28MB）常驻，关闭 `preventSleep` 消除防息屏锁，切屏响应由 ~1s 降至 ~0.15s。
+> **Mac 端极简低占用与防脑裂（v3.3）**：仅保留 2 个轻量 `launchd` 服务（`deskflow-core` ~12MB + `mac-log-server` ~15MB，合计约 **27MB**），彻底免除 BetterDisplay 与 Deskflow Qt6 GUI 常驻，关闭 `preventSleep` 消除防息屏锁；新增**零轮询 HDMI 拔线重插/解锁自动拉回 Mac 画面**（配合 Deskflow 双向焦点跟踪与 DarkWake 拦截，开会回来插上线 1~2 秒自动恢复，不误抢 Windows 画面）。
 
 ---
 
@@ -171,6 +171,7 @@ Windows 端脚本会自动完成：
 | **Windows 重启后失效 / 配置漂移** | 双击 Win 桌面 `一键上报日志到Mac.bat`，查看报告中 `Deskflow Config Sources` 是否重新出现了 `%APPDATA%` 或 `systemprofile` 下的 `Deskflow.conf`，以及 `deskflow-core.exe` 是否带 `--settings "C:/ProgramData/Deskflow/Deskflow.conf"`；必要时双击 `一键热更新-KVM.bat`。 |
 | **UAC 弹窗 / 安装程序界面鼠标卡死** | 1. 运行 `setup-win.ps1 -Check`，确认 `Deskflow` 服务为 `Running`，且 `C:\ProgramData\Deskflow\Deskflow.conf` 中 `processMode=0`、`elevate=true`。<br>2. 检查 `C:\ProgramData\Deskflow\deskflow-daemon.log` 是否有 Winlogon token 获取异常。 |
 | **首次配对卡在 TLS 信任** | 使用 `bash setup-mac.sh --win-cmd` 免拷贝部署或确保 `win-bootstrap.json` 已带入 `C:\ProgramData\Deskflow\tls\trusted-servers`；同时留意 Mac 桌面是否弹出信任 Windows 客户端的确认框。 |
+| **拔掉 Mac HDMI 去开会，回来插上线画面还停在 Win** | v3.3 已内置零轮询自动拉回机制（`CGDisplayRegisterReconfigurationCallback` + `com.apple.screenIsUnlocked` + Deskflow `enterCommand`/`exitCommand` 焦点跟踪）：插上线或解锁后约 1~2 秒自动通过 `m1ddc` 把显示器切回 Mac。若仍需手动拉回，可运行 `~/Library/Deskflow/switch-to-mac.sh` 或查看 `~/Library/Deskflow/logs/switch-to-mac.log`。 |
 | **热更新或上报日志连接失败** | 1. Mac 上跑 `bash setup-mac.sh --check` 确认 `com.macwinkvm.logserver` 运行正常且 `/health` 返回 OK。<br>2. 确认防火墙放行端口 `24899` 且两端 `log_token` 一致。<br>3. 上报失败时 Win 桌面会自动生成离线快照 `win-kvm-diag.txt`。 |
 
 ---

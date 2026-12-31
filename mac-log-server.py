@@ -21,12 +21,14 @@ import json
 import os
 import pathlib
 import secrets
+import select
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 
 DF_DIR = pathlib.Path.home() / "Library/Deskflow"
@@ -35,7 +37,10 @@ OUT_DIR = DF_DIR / "diagnostics"
 WIN_LATEST = OUT_DIR / "latest-win.txt"
 FULL_LATEST = OUT_DIR / "latest-report.txt"
 SWITCH_LOG = DF_DIR / "logs/switch-to-win.log"
+SWITCH_TO_MAC_LOG = DF_DIR / "logs/switch-to-mac.log"
 LEGACY_SWITCH_LOG = pathlib.Path("/tmp/deskflow-switch-to-win.log")
+FOCUS_STATE_PATH = DF_DIR / "state/focus.json"
+SWITCH_TO_MAC_SCRIPT = DF_DIR / "switch-to-mac.sh"
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
 REQUEST_TIMEOUT_SEC = 10
@@ -257,6 +262,14 @@ def collect_mac_snapshot() -> str:
         parts.append("\n".join(LEGACY_SWITCH_LOG.read_text(errors="ignore").splitlines()[-40:]))
     else:
         parts.append("(no log yet)")
+
+    parts.append("\n--- [Mac] Focus State & Auto-Reclaim Log (last 20 lines) ---")
+    if FOCUS_STATE_PATH.exists():
+        parts.append("focus.json: " + FOCUS_STATE_PATH.read_text(errors="ignore").strip())
+    if SWITCH_TO_MAC_LOG.exists():
+        parts.append("\n".join(SWITCH_TO_MAC_LOG.read_text(errors="ignore").splitlines()[-20:]))
+    else:
+        parts.append("(no reclaim log yet)")
 
     parts.append("\n--- [Mac] Deskflow File Log (last 60 lines) ---")
     df_log = DF_DIR / "deskflow.log"
@@ -550,6 +563,257 @@ def make_handler(expected_token: str):
     return Handler
 
 
+def load_focus_state() -> tuple[str, float]:
+    """读取 Deskflow 当前键鼠焦点状态（由 switch-to-win.sh 与 on-enter-mac.sh 原子维护）。"""
+    if not FOCUS_STATE_PATH.exists():
+        return "mac", 0.0
+    try:
+        data = json.loads(FOCUS_STATE_PATH.read_text(encoding="utf-8"))
+        focus = str(data.get("focus", "mac")).strip().lower()
+        ts = float(data.get("ts", 0.0) or 0.0)
+        return (focus if focus in ("mac", "win") else "mac"), ts
+    except Exception:
+        return "mac", 0.0
+
+
+class DisplayReclaimWatcher:
+    """
+    零轮询、纯事件驱动的外接屏重插与解锁恢复监听（基于 macOS CoreGraphics + CFRunLoop）：
+    - 场景：拔掉 Mac HDMI 去开会 -> 外接屏自动切到 Windows -> 回来插回 HDMI 后外接屏仍停在 Windows，
+      而 Mac 键鼠焦点在 Mac（出现画面/键鼠脑裂）。
+    - 机制：监听 CGDisplayRegisterReconfigurationCallback（外接屏拔出->插回 / 唤醒启用）与
+      com.apple.screenIsUnlocked（解锁），经过防抖、防 DarkWake 与 Deskflow 焦点防误切保护后，
+      调用 switch-to-mac.sh 自动通过 m1ddc 把显示器切回 Mac 信号源。
+    """
+
+    kCGDisplayBeginConfigurationFlag = 1 << 0
+    kCGDisplayAddFlag = 1 << 4
+    kCGDisplayEnabledFlag = 1 << 6
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending_timer: threading.Timer | None = None
+        self._last_reclaim_mono: float = 0.0
+        self._had_ext: bool = False
+        self._ext_absent_since: float | None = None
+        self._cg = None
+        self._cf = None
+        self._main_rl = None
+        self._dist_center = None
+        # 持有 C 回调引用防止被 Python GC 回收
+        self._cg_cb = None
+        self._unlock_cb = None
+        self._unlock_name = None
+        self._registered = False
+
+    def _get_online_external_displays(self) -> list[int]:
+        if self._cg is None:
+            return []
+        import ctypes
+
+        arr = (ctypes.c_uint32 * 8)()
+        cnt = ctypes.c_uint32(0)
+        if self._cg.CGGetOnlineDisplayList(8, arr, ctypes.byref(cnt)) != 0:
+            return []
+        return [int(arr[i]) for i in range(cnt.value) if self._cg.CGDisplayIsBuiltin(arr[i]) == 0]
+
+    def _any_external_awake(self, ext_ids: list[int]) -> bool:
+        if self._cg is None or not ext_ids:
+            return False
+        return any(self._cg.CGDisplayIsAsleep(did) == 0 for did in ext_ids)
+
+    def _schedule_reclaim(self, reason: str, delay_sec: float, absence_sec: float) -> None:
+        with self._lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+            t = threading.Timer(delay_sec, self._run_reclaim_check, args=(reason, absence_sec))
+            t.daemon = True
+            self._pending_timer = t
+            t.start()
+
+    def _run_reclaim_check(self, reason: str, absence_sec: float) -> None:
+        if not SWITCH_TO_MAC_SCRIPT.is_file() or not os.access(SWITCH_TO_MAC_SCRIPT, os.X_OK):
+            return
+
+        now_mono = time.monotonic()
+        with self._lock:
+            if now_mono - self._last_reclaim_mono < 8.0:
+                return
+
+        ext_ids = self._get_online_external_displays()
+        if not ext_ids or not self._any_external_awake(ext_ids):
+            # 拦截 DarkWake / 外接屏未点亮状态，绝不干扰正在使用 Windows 的用户
+            return
+
+        focus, focus_ts = load_focus_state()
+        since_focus = max(0.0, time.time() - focus_ts)
+        if focus == "win":
+            if since_focus < 15.0:
+                return
+            # 仅当外接屏确实经历了 >=10s 物理拔线再重插（如开会回来插线），才覆盖陈旧的 win 焦点
+            if not (reason == "replug" and absence_sec >= 10.0):
+                return
+
+        with self._lock:
+            self._last_reclaim_mono = time.monotonic()
+
+        try:
+            r = subprocess.run(
+                [str(SWITCH_TO_MAC_SCRIPT), "--reason", reason],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            print(
+                f"[INFO] Auto-reclaim ({reason}, absent={absence_sec:.1f}s, focus={focus}) -> rc={r.returncode}",
+                flush=True,
+            )
+        except Exception as e:
+            sys.stderr.write(f"[WARN] Auto-reclaim ({reason}) failed: {e}\n")
+
+    def register(self) -> bool:
+        if sys.platform != "darwin":
+            return False
+        try:
+            import ctypes
+
+            cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+            cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+
+            cg.CGGetOnlineDisplayList.argtypes = [
+                ctypes.c_uint32,
+                ctypes.POINTER(ctypes.c_uint32),
+                ctypes.POINTER(ctypes.c_uint32),
+            ]
+            cg.CGGetOnlineDisplayList.restype = ctypes.c_int32
+            cg.CGDisplayIsBuiltin.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsBuiltin.restype = ctypes.c_uint32
+            cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+            cg.CGDisplayIsAsleep.restype = ctypes.c_uint32
+
+            CG_CB_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p)
+            cg.CGDisplayRegisterReconfigurationCallback.argtypes = [CG_CB_TYPE, ctypes.c_void_p]
+            cg.CGDisplayRegisterReconfigurationCallback.restype = ctypes.c_int32
+            cg.CGDisplayRemoveReconfigurationCallback.argtypes = [CG_CB_TYPE, ctypes.c_void_p]
+            cg.CGDisplayRemoveReconfigurationCallback.restype = ctypes.c_int32
+
+            cf.CFRunLoopGetMain.restype = ctypes.c_void_p
+            cf.CFRunLoopRun.argtypes = []
+            cf.CFRunLoopRun.restype = None
+            cf.CFRunLoopStop.argtypes = [ctypes.c_void_p]
+            cf.CFRunLoopStop.restype = None
+
+            cf.CFNotificationCenterGetDistributedCenter.restype = ctypes.c_void_p
+            cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+            cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+            NOTIF_CB_TYPE = ctypes.CFUNCTYPE(
+                None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )
+            cf.CFNotificationCenterAddObserver.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                NOTIF_CB_TYPE,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_long,
+            ]
+            cf.CFNotificationCenterRemoveObserver.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+
+            self._cg = cg
+            self._cf = cf
+            self._main_rl = cf.CFRunLoopGetMain()
+            self._had_ext = bool(self._get_online_external_displays())
+
+            @CG_CB_TYPE
+            def _on_display_reconfig(_display_id: int, flags: int, _user_info) -> None:
+                # 仅在配置完成阶段检查（忽略 BeginConfiguration）
+                if flags & self.kCGDisplayBeginConfigurationFlag:
+                    return
+                cur_exts = self._get_online_external_displays()
+                now_mono = time.monotonic()
+                with self._lock:
+                    if not cur_exts:
+                        if self._had_ext:
+                            self._had_ext = False
+                            self._ext_absent_since = now_mono
+                            print("[INFO] External display disconnected", flush=True)
+                        return
+                    was_absent = not self._had_ext
+                    absence_sec = (now_mono - self._ext_absent_since) if self._ext_absent_since is not None else 0.0
+                    self._had_ext = True
+                    self._ext_absent_since = None
+
+                if was_absent:
+                    print(f"[INFO] External display re-attached after {absence_sec:.1f}s", flush=True)
+                    self._schedule_reclaim("replug", delay_sec=1.6, absence_sec=absence_sec)
+                elif flags & (self.kCGDisplayAddFlag | self.kCGDisplayEnabledFlag):
+                    self._schedule_reclaim("replug_wake", delay_sec=1.6, absence_sec=0.0)
+
+            @NOTIF_CB_TYPE
+            def _on_screen_unlocked(_center, _obs, _name, _obj, _user_info) -> None:
+                self._schedule_reclaim("unlock", delay_sec=1.2, absence_sec=0.0)
+
+            self._cg_cb = _on_display_reconfig
+            self._unlock_cb = _on_screen_unlocked
+
+            if cg.CGDisplayRegisterReconfigurationCallback(self._cg_cb, None) != 0:
+                return False
+
+            self._dist_center = cf.CFNotificationCenterGetDistributedCenter()
+            # kCFStringEncodingUTF8 = 0x08000100; CFNotificationSuspensionBehaviorDeliverImmediately = 4
+            self._unlock_name = cf.CFStringCreateWithCString(None, b"com.apple.screenIsUnlocked", 0x08000100)
+            if self._dist_center and self._unlock_name:
+                cf.CFNotificationCenterAddObserver(
+                    self._dist_center, None, self._unlock_cb, self._unlock_name, None, 4
+                )
+
+            self._registered = True
+            print(
+                f"[OK] Event-driven display reclaim watcher active (ext_online={self._had_ext}, zero-polling)",
+                flush=True,
+            )
+            return True
+        except Exception as e:
+            sys.stderr.write(f"[WARN] DisplayReclaimWatcher unavailable: {e}\n")
+            return False
+
+    def stop_runloop(self) -> None:
+        with self._lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+                self._pending_timer = None
+        if self._cf is not None and self._main_rl:
+            try:
+                self._cf.CFRunLoopStop(self._main_rl)
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        if self._cf is not None and self._registered:
+            self._cf.CFRunLoopRun()
+
+    def unregister(self) -> None:
+        with self._lock:
+            if self._pending_timer is not None:
+                self._pending_timer.cancel()
+                self._pending_timer = None
+        if not self._registered:
+            return
+        try:
+            if self._cg is not None and self._cg_cb is not None:
+                self._cg.CGDisplayRemoveReconfigurationCallback(self._cg_cb, None)
+            if self._cf is not None and self._dist_center and self._unlock_name:
+                self._cf.CFNotificationCenterRemoveObserver(self._dist_center, None, self._unlock_name, None)
+        except Exception:
+            pass
+        self._registered = False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Mac + Win KVM hardened diagnostic log receiver")
     parser.add_argument("--bind", default=os.environ.get("KVM_LOG_BIND", ""), help="Bind address (default: 127.0.0.1 + active LAN IP)")
@@ -601,34 +865,76 @@ def main() -> int:
         return 1
 
     stop_event = threading.Event()
+    reclaim_watcher = DisplayReclaimWatcher()
+    use_runloop = reclaim_watcher.register()
 
     def _shutdown(_signum, _frame):
         stop_event.set()
+        reclaim_watcher.stop_runloop()
         with servers_lock:
             active = list(servers.values())
         for srv in active:
             threading.Thread(target=srv.shutdown, daemon=True).start()
 
+    # 零唤醒管道通知：确保 SIGTERM/SIGINT 能立刻唤醒阻塞在 C 层 CFRunLoopRun() 的主线程
+    sig_r_fd = sig_w_fd = -1
+    if use_runloop:
+        try:
+            sig_r_fd, sig_w_fd = os.pipe()
+            os.set_blocking(sig_r_fd, False)
+            os.set_blocking(sig_w_fd, False)
+            signal.set_wakeup_fd(sig_w_fd)
+
+            def _watch_signal_pipe() -> None:
+                try:
+                    select.select([sig_r_fd], [], [])
+                except Exception:
+                    pass
+                stop_event.set()
+                reclaim_watcher.stop_runloop()
+
+            threading.Thread(target=_watch_signal_pipe, daemon=True).start()
+        except Exception:
+            pass
+
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
     # 低频零 fork 跟踪 DHCP / 多网卡变化（180s 间隔，大幅降低空闲唤醒与 CPU 占用）
-    while not stop_event.is_set():
-        stop_event.wait(180.0)
-        if stop_event.is_set() or args.bind:
-            continue
-        cur_lans = set(detect_lan_ipv4s_zero_fork())
-        with servers_lock:
-            existing_non_loop = [a for a in servers if a != "127.0.0.1"]
-        for old_ip in existing_non_loop:
-            if old_ip not in cur_lans:
-                unbind_addr(old_ip)
-        for new_ip in cur_lans:
-            bind_addr(new_ip)
+    def _lan_refresh_loop() -> None:
+        while not stop_event.is_set():
+            stop_event.wait(180.0)
+            if stop_event.is_set() or args.bind:
+                continue
+            cur_lans = set(detect_lan_ipv4s_zero_fork())
+            with servers_lock:
+                existing_non_loop = [a for a in servers if a != "127.0.0.1"]
+            for old_ip in existing_non_loop:
+                if old_ip not in cur_lans:
+                    unbind_addr(old_ip)
+            for new_ip in cur_lans:
+                bind_addr(new_ip)
+
+    if use_runloop:
+        threading.Thread(target=_lan_refresh_loop, daemon=True).start()
+        reclaim_watcher.run()
+        reclaim_watcher.unregister()
+    else:
+        _lan_refresh_loop()
+
+    for fd in (sig_r_fd, sig_w_fd):
+        if fd >= 0:
+            try:
+                if fd == sig_w_fd:
+                    signal.set_wakeup_fd(-1)
+                os.close(fd)
+            except Exception:
+                pass
 
     with servers_lock:
         for srv in list(servers.values()):
             try:
+                srv.shutdown()
                 srv.server_close()
             except Exception:
                 pass

@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.3.0 - 2026-12-31
+- **修复 Mac 拔掉 HDMI 开会后重插“画面停在 Windows、键鼠在 Mac”脑裂问题**：
+  - **零轮询原生事件监听**：`mac-log-server.py` 集成 `DisplayReclaimWatcher`，通过 macOS CoreGraphics `CGDisplayRegisterReconfigurationCallback` + `CFNotificationCenter`（`com.apple.screenIsUnlocked`）+ `signal.set_wakeup_fd` 运行在主 `CFRunLoop`（0 新增进程、0% 空闲 CPU、0 轮询唤醒）。
+  - **双向焦点跟踪与防误切保护**：启用 Deskflow 原生 `core/enableEnterCommand`（`on-enter-mac.sh`）配合 `exitCommand`（`switch-to-win.sh`）原子维护 `~/Library/Deskflow/state/focus.json`，并校验 `CGDisplayIsAsleep == 0` 拦截后台 DarkWake，确保正在使用 Windows 时绝不误抢画面；同时为 Win→Mac 切回增加 1.8s 后台 `enter_fallback` 双保险。
+  - **新增 `~/Library/Deskflow/switch-to-mac.sh`**：支持通过非活动 HDMI 口直接调用 `m1ddc` 把显示器从 Win 拉回 Mac（适配 DELL 等显示器 2.2s 锁相回读、先读防闪烁、1 次重试与结构化日志 `~/Library/Deskflow/logs/switch-to-mac.log`），也可随时手动调用。
+
 ## v3.2.0 - 2026-12-31
 - **Mac 端极简低占用架构（常驻内存 141 MB → 26 MB，降幅 81%）**：
   - **Apple Silicon 默认零常驻 `m1ddc v1.3.4`**：通过官方源码 SHA-256 校验本地编译 71KB 二进制至 `~/Library/Deskflow/bin/m1ddc`，替代 81MB 常驻 BetterDisplay 完成 DDC 切屏（~140ms 响应、0 后台内存/CPU/唤醒）；支持 `uuid=` → `serial=` → 默认外接屏多级回退，Intel 或 `--ddc-tool betterdisplay` 自动回退 BetterDisplay。

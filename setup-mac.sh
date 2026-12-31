@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Mac + Windows 单屏软 KVM 一键部署脚本（Mac 服务端 v3.2 极简低占用版）
+# Mac + Windows 单屏软 KVM 一键部署脚本（Mac 服务端 v3.3 极简低占用 + 拔线重插自动拉回）
 # 核心能力：
 #   - Apple Silicon 默认编译安装 71KB 零常驻切屏工具 m1ddc v1.3.4（官方源码 SHA-256 校验），彻底免常驻 BetterDisplay；Intel 或 --ddc-tool betterdisplay 自动回退 BetterDisplay
 #   - 默认以 launchd 无头模式托管 deskflow-core（com.macwinkvm.deskflow，ProcessType=Interactive），免常驻 Qt6 Deskflow GUI，并关闭 preventSleep 消除常驻防息屏锁
@@ -32,10 +32,14 @@ DF_PLIST_PATH="$HOME/Library/LaunchAgents/${DF_LAUNCH_LABEL}.plist"
 DF_DIR="$HOME/Library/Deskflow"
 BIN_DIR="${DF_DIR}/bin"
 LOG_DIR="${DF_DIR}/logs"
+STATE_DIR="${DF_DIR}/state"
 BACKUP_DIR="${DF_DIR}/backups"
 MANIFEST_PATH="${DF_DIR}/kvm-manifest.json"
 BOOTSTRAP_PATH="${SCRIPT_DIR}/win-bootstrap.json"
 SWITCH_SCRIPT="${DF_DIR}/switch-to-win.sh"
+SWITCH_TO_MAC_SCRIPT="${DF_DIR}/switch-to-mac.sh"
+ON_ENTER_MAC_SCRIPT="${DF_DIR}/on-enter-mac.sh"
+FOCUS_STATE_FILE="${STATE_DIR}/focus.json"
 SERVER_CONF="${DF_DIR}/deskflow-server.conf"
 DESKFLOW_CONF="${DF_DIR}/Deskflow.conf"
 INSTALLED_LOG_SERVER="${BIN_DIR}/mac-log-server.py"
@@ -502,6 +506,14 @@ run_health_check() {
     warn "未找到统一清单: ${MANIFEST_PATH}"
   fi
 
+  if [ -x "$SWITCH_TO_MAC_SCRIPT" ] && [ -x "$ON_ENTER_MAC_SCRIPT" ]; then
+    local cur_focus
+    cur_focus="$("$PYTHON_BIN" -c 'import json,pathlib; p=pathlib.Path(r"'"$FOCUS_STATE_FILE"'"); print(json.loads(p.read_text()).get("focus","mac") if p.exists() else "mac")' 2>/dev/null || echo "mac")"
+    ok "外接屏重插自动拉回与焦点跟踪已就绪 (当前焦点: ${cur_focus})"
+  else
+    warn "外接屏重插自动拉回脚本尚未部署（运行 bash setup-mac.sh --repair 可补齐）"
+  fi
+
   local login_items
   login_items="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null || true)"
   if [ "$ddc_tool" = "betterdisplay" ]; then
@@ -534,14 +546,14 @@ run_uninstall() {
   fi
   unload_launch_agent "$LAUNCH_LABEL" "$PLIST_PATH"
   unload_launch_agent "$DF_LAUNCH_LABEL" "$DF_PLIST_PATH"
-  rm -f "$INSTALLED_LOG_SERVER" "$M1DDC_BIN" "$SWITCH_SCRIPT" "$MANIFEST_PATH" "$BOOTSTRAP_PATH"
+  rm -f "$INSTALLED_LOG_SERVER" "$M1DDC_BIN" "$SWITCH_SCRIPT" "$SWITCH_TO_MAC_SCRIPT" "$ON_ENTER_MAC_SCRIPT" "$FOCUS_STATE_FILE" "$MANIFEST_PATH" "$BOOTSTRAP_PATH"
   if [ -f "$DESKFLOW_CONF" ]; then
     backup_file_if_exists "$DESKFLOW_CONF"
     "$PYTHON_BIN" - "$DESKFLOW_CONF" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
 lines = p.read_text(encoding="utf-8", errors="ignore").splitlines()
-out = [l for l in lines if not l.startswith(("enableExitCommand=", "exitCommand="))]
+out = [l for l in lines if not l.startswith(("enableExitCommand=", "exitCommand=", "enableEnterCommand=", "enterCommand="))]
 p.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
   fi
@@ -624,7 +636,7 @@ else
 fi
 
 printf "\n${C_BOLD}=========================================================${C_RESET}\n"
-printf "${C_BOLD}   Mac + Win 单屏软 KVM 一键部署（Mac 服务端 v3.2）      ${C_RESET}\n"
+printf "${C_BOLD}   Mac + Win 单屏软 KVM 一键部署（Mac 服务端 v3.3）      ${C_RESET}\n"
 printf "${C_BOLD}=========================================================${C_RESET}\n"
 printf "检测到本机信息：\n"
 printf "  • Mac 架构    : %s (macOS %s)\n" "$ARCH" "$(sw_vers -productVersion)"
@@ -867,8 +879,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 # 2. 写配置前先优雅停止 launchd 托管核心及 GUI 进程，避免运行中覆盖或 KeepAlive 抢先拉起
-mkdir -p "$DF_DIR" "$BIN_DIR" "$LOG_DIR" "$BACKUP_DIR"
-chmod 700 "$BIN_DIR" "$LOG_DIR" "$BACKUP_DIR" || true
+mkdir -p "$DF_DIR" "$BIN_DIR" "$LOG_DIR" "$STATE_DIR" "$BACKUP_DIR"
+chmod 700 "$BIN_DIR" "$LOG_DIR" "$STATE_DIR" "$BACKUP_DIR" || true
 
 if launchctl print "gui/$(id -u)/${DF_LAUNCH_LABEL}" >/dev/null 2>&1; then
   info "正在暂停 launchd 托管的 deskflow-core 以安全更新配置..."
@@ -911,8 +923,12 @@ DISPLAY_SERIAL="${DISP_SERIAL}"
 DISPLAY_PRODUCT="${DISP_PRODUCT}"
 LOG_DIR="\$HOME/Library/Deskflow/logs"
 LOG_FILE="\${LOG_DIR}/switch-to-win.log"
+STATE_DIR="\$HOME/Library/Deskflow/state"
+FOCUS_FILE="\${STATE_DIR}/focus.json"
 
-mkdir -p "\$LOG_DIR"
+mkdir -p "\$LOG_DIR" "\$STATE_DIR"
+# 原子记录当前 Deskflow 焦点已切往 Windows（防止自动重插/解锁监听误抢画面）
+printf '{"focus":"win","ts":%s}\n' "\$(date +%s)" > "\${FOCUS_FILE}.tmp.\$\$" && mv -f "\${FOCUS_FILE}.tmp.\$\$" "\$FOCUS_FILE"
 # 日志超过 200KB 自动截断保留最近 200 行
 if [ -f "\$LOG_FILE" ] && [ "\$(wc -c < "\$LOG_FILE" 2>/dev/null || echo 0)" -gt 204800 ]; then
   tail -n 200 "\$LOG_FILE" > "\${LOG_FILE}.tmp" && mv "\${LOG_FILE}.tmp" "\$LOG_FILE"
@@ -1101,6 +1117,215 @@ fi
 EOF
 chmod 755 "$SWITCH_SCRIPT"
 
+# 3b. 写入 Mac 端自动/手动拉回 Mac 画面脚本（用于 HDMI 拔线开会重插后自动抢回，以及 Win->Mac 兜底）
+cat > "$SWITCH_TO_MAC_SCRIPT" <<EOF
+#!/usr/bin/env bash
+# 将外接显示器从 Windows 拉回 Mac 输入源（v3.3：支持 HDMI 重插自动拉回、解锁恢复、enter_fallback 兜底与手动调用）
+set -u
+
+REASON="manual"
+while [ "\$#" -gt 0 ]; do
+  case "\$1" in
+    --reason)
+      shift
+      [ "\$#" -gt 0 ] && REASON="\$1"
+      ;;
+    --reason=*)
+      REASON="\${1#*=}"
+      ;;
+  esac
+  shift || true
+done
+
+DDC_TOOL="${DDC_TOOL}"
+M1DDC="${M1DDC_BIN}"
+BD="/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
+MAC_DDC="${MAC_DDC}"
+WIN_DDC="${WIN_DDC}"
+DISPLAY_UUID="${DISP_UUID}"
+DISPLAY_SERIAL="${DISP_SERIAL}"
+DISPLAY_PRODUCT="${DISP_PRODUCT}"
+LOG_DIR="\$HOME/Library/Deskflow/logs"
+LOG_FILE="\${LOG_DIR}/switch-to-mac.log"
+STATE_DIR="\$HOME/Library/Deskflow/state"
+FOCUS_FILE="\${STATE_DIR}/focus.json"
+
+mkdir -p "\$LOG_DIR" "\$STATE_DIR"
+if [ -f "\$LOG_FILE" ] && [ "\$(wc -c < "\$LOG_FILE" 2>/dev/null || echo 0)" -gt 204800 ]; then
+  tail -n 200 "\$LOG_FILE" > "\${LOG_FILE}.tmp" && mv "\${LOG_FILE}.tmp" "\$LOG_FILE"
+fi
+
+ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+notify_fail() {
+  /usr/bin/osascript -e "display notification \"\$1\" with title \"MacWinKVM 自动切回 Mac\"" >/dev/null 2>&1 || true
+}
+vcp_matches() {
+  local raw="\$1" target="\$2"
+  [[ "\$raw" =~ ^[0-9]+$ ]] || return 1
+  [ "\$raw" -eq "\$target" ] && return 0
+  [ \$(( raw & 255 )) -eq "\$target" ] && return 0
+  return 1
+}
+mark_focus_mac() {
+  printf '{"focus":"mac","ts":%s}\n' "\$(date +%s)" > "\${FOCUS_FILE}.tmp.\$\$" && mv -f "\${FOCUS_FILE}.tmp.\$\$" "\$FOCUS_FILE"
+}
+
+START_MS="\$(date +%s)000"
+
+# ========== 路径 A：m1ddc（支持通过非活动 HDMI DDC 直接把显示器拉回 Mac） ==========
+if [ "\$DDC_TOOL" = "m1ddc" ] && [ -x "\$M1DDC" ]; then
+  SEL_ARGS=()
+  SEL_LABEL="default"
+  if [ -n "\$DISPLAY_UUID" ]; then
+    SEL_ARGS=(display "uuid=\${DISPLAY_UUID}")
+    SEL_LABEL="uuid=\${DISPLAY_UUID}"
+  elif [ -n "\$DISPLAY_SERIAL" ]; then
+    SEL_ARGS=(display "serial=\${DISPLAY_SERIAL}")
+    SEL_LABEL="serial=\${DISPLAY_SERIAL}"
+  fi
+
+  m1ddc_get_input() {
+    local out
+    if [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+      out="\$("\$M1DDC" "\${SEL_ARGS[@]}" get input 2>/dev/null | tr -d '[:space:]' || true)"
+    else
+      out="\$("\$M1DDC" get input 2>/dev/null | tr -d '[:space:]' || true)"
+    fi
+    [[ "\$out" =~ ^[0-9]+$ ]] && printf '%s' "\$out" || true
+  }
+
+  m1ddc_set_mac() {
+    if [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+      "\$M1DDC" "\${SEL_ARGS[@]}" set input "\$MAC_DDC" 2>&1
+    else
+      "\$M1DDC" set input "\$MAC_DDC" 2>&1
+    fi
+  }
+
+  BEFORE="\$(m1ddc_get_input)"
+  if [ -z "\$BEFORE" ] && [ -n "\$DISPLAY_UUID" ] && [ -n "\$DISPLAY_SERIAL" ]; then
+    SEL_ARGS=(display "serial=\${DISPLAY_SERIAL}")
+    SEL_LABEL="serial=\${DISPLAY_SERIAL}"
+    BEFORE="\$(m1ddc_get_input)"
+  fi
+  if [ -z "\$BEFORE" ] && [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+    SEL_ARGS=()
+    SEL_LABEL="default"
+    BEFORE="\$(m1ddc_get_input)"
+  fi
+  # 热插拔刚完成时 HDMI DDC 可能还在握手中，非 enter_fallback 模式下补读一次
+  if [ -z "\$BEFORE" ] && [ "\$REASON" != "enter_fallback" ]; then
+    sleep 1.0
+    BEFORE="\$(m1ddc_get_input)"
+  fi
+
+  if vcp_matches "\$BEFORE" "\$MAC_DDC"; then
+    echo "\$(ts) status=ALREADY_ON_MAC reason=\${REASON} tool=m1ddc selector=\${SEL_LABEL} target=\${MAC_DDC} before=\${BEFORE}" >> "\$LOG_FILE"
+    exit 0
+  fi
+
+  # enter_fallback 仅在明确确认显示器仍卡在 Win 输入源时才介入，避免干扰正常切换过程
+  if [ "\$REASON" = "enter_fallback" ]; then
+    if ! vcp_matches "\$BEFORE" "\$WIN_DDC"; then
+      exit 0
+    fi
+  elif [ -z "\$BEFORE" ] && [ "\$REASON" != "manual" ]; then
+    echo "\$(ts) status=SKIP_NO_DDC reason=\${REASON} tool=m1ddc selector=\${SEL_LABEL} target=\${MAC_DDC}" >> "\$LOG_FILE"
+    exit 0
+  fi
+
+  SET_RC=0
+  SET_OUT="\$(m1ddc_set_mac)" || SET_RC=\$?
+  # 实测 DELL 显示器从 DP1 切回 HDMI1 时约需 2.0s 完成信号锁相，切早回读会出现 no valid reply
+  sleep 2.2
+  AFTER="\$(m1ddc_get_input)"
+  if [ -z "\$AFTER" ]; then
+    sleep 1.0
+    AFTER="\$(m1ddc_get_input)"
+  fi
+
+  if [ "\$SET_RC" -ne 0 ] || vcp_matches "\$AFTER" "\$WIN_DDC"; then
+    SET_RC=0
+    SET_OUT="\$(m1ddc_set_mac)" || SET_RC=\$?
+    sleep 2.2
+    AFTER="\$(m1ddc_get_input)"
+  fi
+
+  END_MS="\$(date +%s)000"
+  ELAPSED=\$(( END_MS - START_MS ))
+  CLEAN_OUT="\$(printf '%s' "\$SET_OUT" | tr '\n' ' ' | cut -c1-160)"
+
+  if vcp_matches "\$AFTER" "\$MAC_DDC"; then
+    mark_focus_mac
+    echo "\$(ts) status=OK_RECLAIMED reason=\${REASON} tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    exit 0
+  elif [ "\$SET_RC" -ne 0 ]; then
+    echo "\$(ts) status=FAILED reason=\${REASON} tool=m1ddc rc=\${SET_RC} selector=\${SEL_LABEL} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER:-?} elapsedMs=\${ELAPSED} out=\"\${CLEAN_OUT}\"" >> "\$LOG_FILE"
+    [ "\$REASON" = "manual" ] && notify_fail "m1ddc 切回 Mac 失败 (rc=\${SET_RC})"
+    exit 1
+  elif vcp_matches "\$AFTER" "\$WIN_DDC"; then
+    echo "\$(ts) status=FAILED_STILL_ON_WIN reason=\${REASON} tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    if [ "\$REASON" = "manual" ] || [ "\$REASON" = "replug" ]; then
+      notify_fail "显示器停留在 Win 源(\${AFTER})，可按 Ctrl+Opt+2 再按 Ctrl+Opt+1 切回"
+    fi
+    exit 1
+  else
+    mark_focus_mac
+    echo "\$(ts) status=OK_SENT reason=\${REASON} tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER:-unknown} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    exit 0
+  fi
+fi
+
+# ========== 路径 B：BetterDisplay 回退 ==========
+if [ ! -x "\$BD" ]; then
+  echo "\$(ts) status=SKIP_NO_TOOL reason=\${REASON} target=\${MAC_DDC}" >> "\$LOG_FILE"
+  exit 0
+fi
+SELECTOR=""
+[ -n "\$DISPLAY_UUID" ] && SELECTOR="-UUID=\${DISPLAY_UUID}"
+[ -z "\$SELECTOR" ] && [ -n "\$DISPLAY_SERIAL" ] && SELECTOR="-alphanumericSerial=\${DISPLAY_SERIAL}"
+[ -z "\$SELECTOR" ] && [ -n "\$DISPLAY_PRODUCT" ] && SELECTOR="-productName=\${DISPLAY_PRODUCT}"
+[ -z "\$SELECTOR" ] && exit 0
+
+BEFORE="\$("\$BD" get "\$SELECTOR" -vcp=inputSelect -ddc 2>/dev/null | tr -d '[:space:]' || true)"
+if vcp_matches "\$BEFORE" "\$MAC_DDC"; then
+  echo "\$(ts) status=ALREADY_ON_MAC reason=\${REASON} tool=betterdisplay selector=\${SELECTOR} target=\${MAC_DDC} before=\${BEFORE}" >> "\$LOG_FILE"
+  exit 0
+fi
+if [ "\$REASON" = "enter_fallback" ] && ! vcp_matches "\$BEFORE" "\$WIN_DDC"; then
+  exit 0
+fi
+"\$BD" set "\$SELECTOR" -vcp=inputSelect -ddc -value="\$MAC_DDC" >/dev/null 2>&1 || true
+sleep 2.2
+AFTER="\$("\$BD" get "\$SELECTOR" -vcp=inputSelect -ddc 2>/dev/null | tr -d '[:space:]' || true)"
+if vcp_matches "\$AFTER" "\$MAC_DDC"; then
+  mark_focus_mac
+  echo "\$(ts) status=OK_RECLAIMED reason=\${REASON} tool=betterdisplay selector=\${SELECTOR} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER}" >> "\$LOG_FILE"
+  exit 0
+fi
+echo "\$(ts) status=SENT_UNVERIFIED reason=\${REASON} tool=betterdisplay selector=\${SELECTOR} target=\${MAC_DDC} before=\${BEFORE:-?} after=\${AFTER:-?}" >> "\$LOG_FILE"
+EOF
+chmod 755 "$SWITCH_TO_MAC_SCRIPT"
+
+# 3c. 写入 Deskflow enterCommand 钩子（返回 Mac 时 5ms 内记录焦点，并在后台做一次 1.8s 兜底切源保护）
+cat > "$ON_ENTER_MAC_SCRIPT" <<EOF
+#!/usr/bin/env bash
+# 由 Deskflow 在键鼠焦点返回 Mac 时触发（v3.3）
+set -u
+STATE_DIR="\$HOME/Library/Deskflow/state"
+FOCUS_FILE="\${STATE_DIR}/focus.json"
+mkdir -p "\$STATE_DIR"
+printf '{"focus":"mac","ts":%s}\n' "\$(date +%s)" > "\${FOCUS_FILE}.tmp.\$\$" && mv -f "\${FOCUS_FILE}.tmp.\$\$" "\$FOCUS_FILE"
+# 不阻塞 Deskflow 主流程：1.8s 后若 Windows 侧未成功把显示器切回 Mac，则由 Mac 侧 m1ddc 自动兜底切回
+(sleep 1.8 && "\$HOME/Library/Deskflow/switch-to-mac.sh" --reason enter_fallback >/dev/null 2>&1) &
+exit 0
+EOF
+chmod 755 "$ON_ENTER_MAC_SCRIPT"
+
+# 初始化焦点状态为 mac（每次重启 deskflow-core 服务端默认焦点在 Mac）
+printf '{"focus":"mac","ts":%s}\n' "$(date +%s)" > "${FOCUS_STATE_FILE}.tmp.$$" && mv -f "${FOCUS_STATE_FILE}.tmp.$$" "$FOCUS_STATE_FILE"
+chmod 600 "$FOCUS_STATE_FILE" || true
+
 # 4. 写入 deskflow-server.conf（保留 links 为空防单屏碰边误切，明确主热键）
 cat > "$SERVER_CONF" <<EOF
 # MacWinKVM v3 托管服务端配置
@@ -1118,13 +1343,13 @@ section: options
 end
 EOF
 
-# 5. 非破坏性合并更新 Deskflow.conf（保留现有 [gui] / [internalConfig] / lastVersion；关闭防息屏锁与冗余 Info 日志）
-"$PYTHON_BIN" - "$DESKFLOW_CONF" "$MAC_NAME" "$WIN_NAME" "$SWITCH_SCRIPT" "$SERVER_CONF" "$DF_DIR" "$CORE_MODE" <<'PY'
+# 5. 非破坏性合并更新 Deskflow.conf（保留现有 [gui] / [internalConfig] / lastVersion；启用 enterCommand 焦点跟踪，关闭防息屏锁与冗余 Info 日志）
+"$PYTHON_BIN" - "$DESKFLOW_CONF" "$MAC_NAME" "$WIN_NAME" "$SWITCH_SCRIPT" "$ON_ENTER_MAC_SCRIPT" "$SERVER_CONF" "$DF_DIR" "$CORE_MODE" <<'PY'
 import pathlib, sys
 from collections import OrderedDict
 
 conf_path = pathlib.Path(sys.argv[1])
-mac_name, win_name, switch_script, server_conf, df_dir, core_mode = sys.argv[2:8]
+mac_name, win_name, switch_script, on_enter_mac_script, server_conf, df_dir, core_mode = sys.argv[2:9]
 
 sections: "OrderedDict[str, OrderedDict[str, str]]" = OrderedDict()
 current = None
@@ -1153,6 +1378,8 @@ set_kv("core", "computerName", mac_name)
 set_kv("core", "coreMode", "2")
 set_kv("core", "enableExitCommand", "true")
 set_kv("core", "exitCommand", switch_script)
+set_kv("core", "enableEnterCommand", "true")
+set_kv("core", "enterCommand", on_enter_mac_script)
 set_kv("core", "port", "24800")
 # 关闭防息屏电源锁（消除 PreventUserIdleDisplaySleep，避免长期阻断显示休眠与能耗）
 set_kv("core", "preventSleep", "false")
