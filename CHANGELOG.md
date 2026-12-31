@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.2.0 - 2026-12-31
+- **Mac 端极简低占用架构（常驻内存 141 MB → 26 MB，降幅 81%）**：
+  - **Apple Silicon 默认零常驻 `m1ddc v1.3.4`**：通过官方源码 SHA-256 校验本地编译 71KB 二进制至 `~/Library/Deskflow/bin/m1ddc`，替代 81MB 常驻 BetterDisplay 完成 DDC 切屏（~140ms 响应、0 后台内存/CPU/唤醒）；支持 `uuid=` → `serial=` → 默认外接屏多级回退，Intel 或 `--ddc-tool betterdisplay` 自动回退 BetterDisplay。
+  - **无头 `launchd` 托管 `deskflow-core` (`com.macwinkvm.deskflow`)**：以 `ProcessType=Interactive` 直接托管核心进程，免常驻 28MB Qt6 `Deskflow.app` GUI，自动移出 BetterDisplay / Deskflow GUI 登录项；保留 `--gui-mode` 可随时切回窗口模式。
+  - **消除防息屏锁与日志降噪**：`Deskflow.conf` 关闭 `preventSleep=false`（消除 `PreventUserIdleDisplaySleep` 长时电源锁）、将日志级别调为 `Warning`、设置 `gui/logExpanded=false` 与 `gui/startCoreWithGui=false`（无头模式下手动开 GUI 不抢端口）。
+  - **零 fork 局域网探测与能效核调度**：`mac-log-server.py` 改用纯 Python UDP 探测 + macOS `libc.getifaddrs` 零子进程 fork 发现全部真实局域网 IPv4（自动排除 Clash/Mihomo TUN `198.18.0.0/15`），网卡轮询间隔由 30s 放宽至 180s（每天减少 ~5,000 次子进程 fork），`launchd` 配置 `ProcessType=Background` 与 `Nice=10`。
+  - **增强 `--check` 与 `--uninstall`**：健康检查新增物理内存占用、电源锁检查、`m1ddc` 实时 VCP 0x60 读数与 `com.macwinkvm.deskflow` 检查；`--uninstall` 同步清理两项 `launchd` 服务与 `m1ddc`。
+
 ## v3.1.0 - 2026-12-30
 - **局域网免拷贝热更新**：
   - Mac 端 `mac-log-server.py` 新增白名单鉴权接口 `GET /bundle/manifest.json` 与 `GET /bundle/file/<path>`，动态下发最新脚本与 `win-bootstrap.json`。

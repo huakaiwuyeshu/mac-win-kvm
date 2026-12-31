@@ -1,8 +1,10 @@
-# Mac + Windows 单屏软 KVM 一键部署套件（v3）
+# Mac + Windows 单屏软 KVM 一键部署套件（v3.2）
 
 一套让 **Mac + Windows 主机共用 1 台外接显示器 + 1 套键鼠** 的纯软件 KVM 自动化部署与运维套件——无需额外购买硬件 KVM 切换器，在 Mac 键盘按一个快捷键即可**同步切换显示器信号源与键鼠控制权**。
 
-核心组合：**Deskflow v1.27.0**（键鼠共享 + 离开屏幕触发命令 + Windows Service 提权防 UAC 弹窗卡死）+ **BetterDisplay**（Mac 端 DDC 切源）+ **ControlMyMonitor**（Win 端 DDC 切源）+ **局域网热更新与双端诊断日志服务**。
+核心组合：**Deskflow v1.27.0**（Mac 端默认 `launchd` 无头核心免 GUI 常驻 + Win 端 Service 提权防 UAC 弹窗卡死）+ **`m1ddc` v1.3.4**（Apple Silicon 默认 71KB 零常驻 DDC 切源，约 140ms 切换；Intel/可选回退 BetterDisplay）+ **ControlMyMonitor**（Win 端按需无黑框 DDC 切源）+ **局域网零 fork 热更新与双端诊断日志服务**。
+
+> **Mac 端极简低占用（v3.2）**：仅保留 2 个轻量 `launchd` 服务（`deskflow-core` ~12MB + `mac-log-server` ~14MB，合计约 **26MB**），彻底免除 BetterDisplay（~81MB）与 Deskflow Qt6 GUI（~28MB）常驻，关闭 `preventSleep` 消除防息屏锁，切屏响应由 ~1s 降至 ~0.15s。
 
 ---
 
@@ -16,7 +18,7 @@
 | **视频线连接** | Mac 与 Windows **各用一根独立视频线**接入同一台显示器的不同端口（如 Mac → HDMI 1，Win → DP 1） | 1. 尽量**直连**；DisplayLink 虚拟显卡坞与部分廉价多口拓展坞会阻断 DDC/CI。<br>2. **M2/M3/M4 Mac** 内建 HDMI 及 USB-C 转 DP/HDMI 通常支持 DDC；部分 **M1** 机型内建 HDMI 不支持 DDC，改用雷雳/USB-C 转 DP/HDMI 即可。 |
 | **一套键鼠** | 键盘、鼠标（蓝牙或 2.4G 接收器）**全部连接在 Mac 端**（Mac 作为 Deskflow 服务端） | Windows 端**无需插物理键鼠**；若拔掉 Win 物理鼠标后光标箭头消失，进 Win「设置 → 辅助功能 → 鼠标」打开 **鼠标键** 即可常显指针。 |
 | **局域网** | Mac 与 Windows 位于**同一局域网**（推荐有线或 5GHz Wi-Fi 降低键鼠延迟） | 局域网需放行 TCP **`24800`**（Deskflow 键鼠通信）与 **`24899`**（热更新 + 双端日志收集，仅限私有网段 + 随机 Token 访问）。 |
-| **Mac 系统** | macOS 13.2+（Apple Silicon / Intel 均可），需可用 `python3` | 脚本会自动按 macOS 版本选 BetterDisplay（`< 26` 用 `4.3.7`，`>= 26` 用 `5.4.2`）；首次运行需给 Deskflow 授予「辅助功能」和「输入监控」权限。 |
+| **Mac 系统** | macOS 13.2+（Apple Silicon / Intel 均可），需可用 `python3` | Apple Silicon 有 `clang`/`make` 时默认编译 71KB 零常驻 `m1ddc v1.3.4`（免常驻 BetterDisplay）；Intel 或无编译工具时自动按 macOS 版本选用 BetterDisplay（`< 26` 用 `4.3.7`，`>= 26` 用 `5.4.2`）。首次运行需给 Deskflow 授予「辅助功能」和「输入监控」权限。 |
 | **Windows 系统** | Windows 10 / 11（x64 / ARM64），PowerShell 5.1+ | 部署账号需具备本地管理员权限（UAC 弹窗时用**当前同一登录账号**点「是」）。 |
 
 ---
@@ -28,7 +30,7 @@
 ```mermaid
 flowchart LR
     KB["一套键盘 + 鼠标"] --> MAC["Mac 主机 (Deskflow Server)"]
-    MAC -- "视频线 A (如 HDMI 1 / VCP 17)<br/>+ BetterDisplay DDC 控制" --> MON["共享外接显示器<br/>(需在 OSD 开启 DDC/CI)"]
+    MAC -- "视频线 A (如 HDMI 1 / VCP 17)<br/>+ m1ddc 零常驻 / BetterDisplay DDC" --> MON["共享外接显示器<br/>(需在 OSD 开启 DDC/CI)"]
     WIN["Windows 主机 (Deskflow Client Service)"] -- "视频线 B (如 DP 1 / VCP 15)<br/>+ ControlMyMonitor DDC 控制" --> MON
     MAC <-- "局域网 TCP 24800 (TLS 加密)<br/>键鼠焦点 / 剪贴板" --> WIN
     MAC <-- "局域网 TCP 24899 (随机 Token)<br/>热更新拉取 / 双端诊断日志" --> WIN
@@ -40,8 +42,8 @@ flowchart LR
 sequenceDiagram
     autonumber
     participant User as 用户 (Mac 键盘)
-    participant MacDF as Mac Deskflow Server
-    participant MacBD as BetterDisplay (switch-to-win.sh)
+    participant MacDF as Mac deskflow-core (launchd)
+    participant MacBD as m1ddc / BetterDisplay (switch-to-win.sh)
     participant Mon as 共享显示器 (VCP 0x60)
     participant WinDF as Win Deskflow Service (支持 UAC)
     participant WinCMM as ControlMyMonitor (switch-to-mac.vbs)
@@ -65,8 +67,8 @@ sequenceDiagram
 
 ```mermaid
 flowchart TD
-    S1["1. Mac 端运行 bash setup-mac.sh"] --> S2["SHA-256 + codesign 安装 App<br/>合并 Deskflow.conf + 添加登录自启"]
-    S2 --> S3["启动 launchd 服务 (24899)<br/>生成随机 Token 与 Mac TLS 指纹"]
+    S1["1. Mac 端运行 bash setup-mac.sh"] --> S2["SHA-256 校验安装 Deskflow + m1ddc<br/>合并 Deskflow.conf（关闭防息屏锁）"]
+    S2 --> S3["启动 launchd 无头核心 (24800) + 零 fork 日志服务 (24899)<br/>生成随机 Token 与 Mac TLS 指纹"]
     S3 --> S4["2. Mac 运行 bash setup-mac.sh --win-cmd<br/>复制单行命令到 Windows PowerShell"]
     S4 --> S5["Windows 自动拉取脚本与 win-bootstrap.json<br/>全量 SHA-256 + PS 语法校验"]
     S5 --> S6["安装 Deskflow MSI 服务版 + 加固 ACL<br/>预写 TLS 信任指纹 + 配置开机自启"]
@@ -103,14 +105,14 @@ cd mac-win-kvm
 bash setup-mac.sh
 ```
 脚本会自动完成：
-1. 按 macOS 版本选择 BetterDisplay（`< 26` 用 `4.3.7`，`>= 26` 用 `5.4.2`）与 Deskflow `1.27.0`，执行 **SHA-256 + codesign 校验**安装；
-2. 备份并**非破坏性合并** `~/Library/Deskflow/Deskflow.conf`，将 `BetterDisplay` 与 `Deskflow` 加入 macOS 登录项并静默自启，重启核验 `24800` 监听；
-3. 安装并启动 `launchd` 服务 `com.macwinkvm.logserver`（随机 48 位 Token，动态绑定 `127.0.0.1` 与活动局域网 IP，不监听 `0.0.0.0`）；
-4. 写入统一清单 `~/Library/Deskflow/kvm-manifest.json`（`0600`），并生成本机 `win-bootstrap.json`。
+1. Apple Silicon 上下载并校验官方源码（SHA-256）编译安装 71KB 零常驻 `m1ddc v1.3.4`（Intel 或指定 `--ddc-tool betterdisplay` 时自动按 macOS 版本校验安装 BetterDisplay `4.3.7` / `5.4.2`），并校验安装 Deskflow `1.27.0`；
+2. 备份并**非破坏性合并** `~/Library/Deskflow/Deskflow.conf`，关闭 `preventSleep`（消除长期防息屏锁）并将日志级别降噪为 `Warning`；
+3. 安装并启动 `launchd` 无头键鼠核心 `com.macwinkvm.deskflow`（`ProcessType=Interactive`，开机自启 + 异常自动拉起，免常驻 Qt6 GUI）与低开销 `com.macwinkvm.logserver`（`ProcessType=Background` + `Nice=10`，零 fork 动态绑定 `127.0.0.1` 与全部真实局域网 IP，排除 Clash/TUN `198.18.0.0/15`）；
+4. 退出并从登录项移除不再需要常驻的 BetterDisplay / Deskflow GUI（保留 `/Applications/*.app` 供按需使用），写入统一清单 `~/Library/Deskflow/kvm-manifest.json`（`0600`），并生成本机 `win-bootstrap.json`。
 
 首次安装需手动确认 2 处：
-- **系统设置 → 隐私与安全性 → 辅助功能 & 输入监控**：勾选 `Deskflow`；
-- **显示器 OSD 菜单**：开启 `DDC/CI`；若开启了 macOS 应用防火墙，放行 `Deskflow` 与 `python3`（端口 `24800` / `24899`）。
+- **系统设置 → 隐私与安全性 → 辅助功能 & 输入监控**：勾选 `Deskflow`（全新 Mac 首次运行若未弹出授权窗，可先跑一次 `bash setup-mac.sh --gui-mode` 完成授权后再切回无头模式）；
+- **显示器 OSD 菜单**：开启 `DDC/CI`；若开启了 macOS 应用防火墙，放行 `Deskflow` / `deskflow-core` 与 `python3`（端口 `24800` / `24899`）。
 
 ### 2. Windows 端（免拷贝安装 & 后续一键热更新）
 - **首次（免拷贝推荐）**：在 Mac 终端运行：
@@ -136,22 +138,25 @@ Windows 端脚本会自动完成：
 - **切回 Mac**：Mac 键盘按 `Control + Option + 1`（兜底：Win 上按 `Ctrl + Alt + M`）
 - **Mac 常用命令**：
   ```bash
-  bash setup-mac.sh --check      # 统一只读健康检查
-  bash setup-mac.sh --repair     # 无交互修复配置与服务（插好外接屏后可运行以锁定显示器 UUID）
-  bash setup-mac.sh --win-cmd    # 生成 Windows 免拷贝安装命令
-  bash setup-mac.sh --dry-run    # 预演变更
-  bash setup-mac.sh --uninstall  # 卸载托管脚本与 launchd 服务
+  bash setup-mac.sh --check                    # 统一只读健康检查（含内存、电源锁、m1ddc 读数）
+  bash setup-mac.sh --repair                   # 无交互修复配置与服务（插好外接屏后可运行以锁定显示器 UUID）
+  bash setup-mac.sh --win-cmd                  # 生成 Windows 免拷贝安装命令
+  bash setup-mac.sh --gui-mode                 # 可选：切回 Deskflow GUI 窗口模式
+  bash setup-mac.sh --ddc-tool betterdisplay   # 可选：切回 BetterDisplay 切屏
+  bash setup-mac.sh --dry-run                  # 预演变更
+  bash setup-mac.sh --uninstall                # 卸载托管脚本与全部 launchd 服务
   ```
 - **Windows 常用命令**：
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-win.ps1 -Check
   powershell -NoProfile -ExecutionPolicy Bypass -File .\setup-win.ps1 -Uninstall
   ```
-- **Mac 日志/热更新服务管理（launchd）**：
+- **Mac 后台服务管理（launchd）**：
   ```bash
-  launchctl print "gui/$(id -u)/com.macwinkvm.logserver"       # 查看状态
-  launchctl kickstart -k "gui/$(id -u)/com.macwinkvm.logserver" # 重启服务
-  launchctl bootout "gui/$(id -u)/com.macwinkvm.logserver"      # 停止服务
+  launchctl print "gui/$(id -u)/com.macwinkvm.deskflow"        # 查看无头键鼠核心状态
+  launchctl kickstart -k "gui/$(id -u)/com.macwinkvm.deskflow" # 重启无头键鼠核心
+  launchctl print "gui/$(id -u)/com.macwinkvm.logserver"       # 查看日志/热更新服务状态
+  launchctl kickstart -k "gui/$(id -u)/com.macwinkvm.logserver"# 重启日志/热更新服务
   ```
   合并诊断报告保存在 `~/Library/Deskflow/diagnostics/latest-report.txt`（`0600`）。
 

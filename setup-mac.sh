@@ -1,26 +1,33 @@
 #!/usr/bin/env bash
-# Mac + Windows 单屏软 KVM 一键部署脚本（Mac 服务端 v3）
+# Mac + Windows 单屏软 KVM 一键部署脚本（Mac 服务端 v3.2 极简低占用版）
 # 核心能力：
-#   - 官方 SHA-256 + codesign 校验安装 Deskflow v1.27.0 与 BetterDisplay（按 macOS 版本自动选 4.3.7 / 5.4.2）
-#   - 非破坏性合并写入 Deskflow.conf（保留 GUI/历史配置），所有文件带唯一后缀备份，写前停进程、写后重启并健康检查
-#   - 外接显示器优先绑定 UUID / 序列号 / 型号，切屏脚本带前读、回读校验、重试、结构化日志与失败系统通知
-#   - 安装并启动 launchd 守护进程 (com.macwinkvm.logserver)，随机 Token 鉴权 + 私有网段监听
-#   - 统一保存 ~/Library/Deskflow/kvm-manifest.json，并生成 win-bootstrap.json 供 Windows 端零手输配对（含 TLS 指纹）
+#   - Apple Silicon 默认编译安装 71KB 零常驻切屏工具 m1ddc v1.3.4（官方源码 SHA-256 校验），彻底免常驻 BetterDisplay；Intel 或 --ddc-tool betterdisplay 自动回退 BetterDisplay
+#   - 默认以 launchd 无头模式托管 deskflow-core（com.macwinkvm.deskflow，ProcessType=Interactive），免常驻 Qt6 Deskflow GUI，并关闭 preventSleep 消除常驻防息屏锁
+#   - 官方 SHA-256 + codesign 校验安装 Deskflow v1.27.0，非破坏性合并写入 Deskflow.conf，写前安全停服务、写后重启并自检
+#   - 外接显示器优先绑定 UUID / 序列号，切屏脚本带前读、回读校验、重试、结构化日志与失败系统通知
+#   - 安装并启动低开销 launchd 日志/热更新服务 (com.macwinkvm.logserver，ProcessType=Background + Nice=10，零 fork 私有网段监听 + 随机 Token 鉴权)
 # 用法：
-#   bash setup-mac.sh              # 交互部署 / 更新
-#   bash setup-mac.sh --repair     # 按已有 manifest 无交互修复配置与服务
-#   bash setup-mac.sh --check      # 统一健康检查（不修改系统）
-#   bash setup-mac.sh --win-cmd    # 打印 Windows 端免拷贝一键安装/热更新命令
-#   bash setup-mac.sh --dry-run    # 预演将要执行的变更
-#   bash setup-mac.sh --uninstall  # 卸载 launchd 日志服务与托管脚本（保留 App 与备份）
+#   bash setup-mac.sh                           # 交互部署 / 更新（默认极简模式：m1ddc + launchd 无头核心）
+#   bash setup-mac.sh --repair                  # 按已有 manifest 无交互修复配置与服务
+#   bash setup-mac.sh --check                   # 统一健康检查（不修改系统）
+#   bash setup-mac.sh --win-cmd                 # 打印 Windows 端免拷贝一键安装/热更新命令
+#   bash setup-mac.sh --gui-mode                # 可选：改用 Deskflow GUI 窗口模式而非 launchd 无头模式
+#   bash setup-mac.sh --ddc-tool betterdisplay  # 可选：强制使用 BetterDisplay 切屏（替代 m1ddc）
+#   bash setup-mac.sh --dry-run                 # 预演将要执行的变更
+#   bash setup-mac.sh --uninstall               # 卸载全部 launchd 服务与托管脚本（保留 App 与备份）
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKFLOW_VER="1.27.0"
+M1DDC_VER="1.3.4"
+M1DDC_URL="https://github.com/waydabber/m1ddc/archive/refs/tags/v${M1DDC_VER}.tar.gz"
+M1DDC_SHA256="180f9d922fb41e5cf8334ab7902232110c4a31006094425393bbfbb7647d038b"
 LOG_PORT_DEFAULT="24899"
 LAUNCH_LABEL="com.macwinkvm.logserver"
 PLIST_PATH="$HOME/Library/LaunchAgents/${LAUNCH_LABEL}.plist"
+DF_LAUNCH_LABEL="com.macwinkvm.deskflow"
+DF_PLIST_PATH="$HOME/Library/LaunchAgents/${DF_LAUNCH_LABEL}.plist"
 
 DF_DIR="$HOME/Library/Deskflow"
 BIN_DIR="${DF_DIR}/bin"
@@ -32,6 +39,7 @@ SWITCH_SCRIPT="${DF_DIR}/switch-to-win.sh"
 SERVER_CONF="${DF_DIR}/deskflow-server.conf"
 DESKFLOW_CONF="${DF_DIR}/Deskflow.conf"
 INSTALLED_LOG_SERVER="${BIN_DIR}/mac-log-server.py"
+M1DDC_BIN="${BIN_DIR}/m1ddc"
 
 MACOS_MAJOR="$(sw_vers -productVersion | cut -d. -f1)"
 if [ "${MACOS_MAJOR:-14}" -ge 26 ]; then
@@ -55,25 +63,46 @@ BETTERDISPLAY_DMG_URL="https://github.com/waydabber/BetterDisplay/releases/downl
 MODE="install"
 DRY_RUN=0
 NON_INTERACTIVE=0
+CLI_DDC_TOOL=""
+CLI_CORE_MODE=""
 
-for arg in "$@"; do
-  case "$arg" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --check) MODE="check" ;;
     --repair) MODE="repair"; NON_INTERACTIVE=1 ;;
     --win-cmd) MODE="wincmd" ;;
     --uninstall) MODE="uninstall" ;;
     --dry-run) DRY_RUN=1 ;;
     --non-interactive|-y) NON_INTERACTIVE=1 ;;
+    --gui-mode) CLI_CORE_MODE="gui" ;;
+    --headless) CLI_CORE_MODE="launchd" ;;
+    --ddc-tool)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "[ERR] --ddc-tool 需要参数: m1ddc 或 betterdisplay" >&2
+        exit 2
+      fi
+      CLI_DDC_TOOL="$1"
+      ;;
+    --ddc-tool=*)
+      CLI_DDC_TOOL="${1#*=}"
+      ;;
     -h|--help)
-      sed -n '2,15p' "$0"
+      sed -n '2,18p' "$0"
       exit 0
       ;;
     *)
-      echo "[ERR] 未知参数: $arg (支持 --check / --repair / --win-cmd / --dry-run / --uninstall / --non-interactive)" >&2
+      echo "[ERR] 未知参数: $1 (支持 --check / --repair / --win-cmd / --gui-mode / --headless / --ddc-tool m1ddc|betterdisplay / --dry-run / --uninstall / --non-interactive)" >&2
       exit 2
       ;;
   esac
+  shift
 done
+
+if [ -n "$CLI_DDC_TOOL" ] && [ "$CLI_DDC_TOOL" != "m1ddc" ] && [ "$CLI_DDC_TOOL" != "betterdisplay" ]; then
+  echo "[ERR] --ddc-tool 仅支持 m1ddc 或 betterdisplay，收到: $CLI_DDC_TOOL" >&2
+  exit 2
+fi
 
 C_GREEN="\033[32m"
 C_YELLOW="\033[33m"
@@ -112,24 +141,88 @@ validate_port() {
   [[ "$1" =~ ^[0-9]{4,5}$ ]] && [ "$1" -ge 1024 ] && [ "$1" -le 65535 ]
 }
 
+is_real_lan_ip() {
+  local ip="$1"
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  [[ "$ip" =~ ^127\. ]] && return 1
+  [[ "$ip" =~ ^169\.254\. ]] && return 1
+  [[ "$ip" =~ ^198\.1[89]\. ]] && return 1
+  return 0
+}
+
 detect_mac_lan_ip() {
   local def_if ip
   def_if="$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)"
-  if [ -n "$def_if" ]; then
+  if [ -n "$def_if" ] && [[ "$def_if" != utun* ]]; then
     ip="$(ipconfig getifaddr "$def_if" 2>/dev/null || true)"
-    if [ -n "$ip" ]; then
+    if [ -n "$ip" ] && is_real_lan_ip "$ip"; then
       printf "%s" "$ip"
       return 0
     fi
   fi
-  for def_if in en0 en1 en2; do
+  for def_if in en0 en1 en2 en3 en4 en5 en6 en7; do
     ip="$(ipconfig getifaddr "$def_if" 2>/dev/null || true)"
-    if [ -n "$ip" ]; then
+    if [ -n "$ip" ] && is_real_lan_ip "$ip"; then
       printf "%s" "$ip"
       return 0
     fi
   done
-  ifconfig | awk '/inet / && $2 !~ /^127\./ && $2 !~ /^169\.254\./ {print $2; exit}' || true
+  ifconfig | awk '/inet / && $2 !~ /^127\./ && $2 !~ /^169\.254\./ && $2 !~ /^198\.1[89]\./ {print $2; exit}' || true
+}
+
+reload_launch_agent() {
+  local label="$1" plist="$2"
+  if launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+    launchctl bootout "gui/$(id -u)/${label}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+  fi
+  launchctl bootstrap "gui/$(id -u)" "$plist" 2>/dev/null || launchctl kickstart -k "gui/$(id -u)/${label}" >/dev/null 2>&1
+  launchctl kickstart -k "gui/$(id -u)/${label}" >/dev/null 2>&1 || true
+}
+
+unload_launch_agent() {
+  local label="$1" plist="$2"
+  if launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1; then
+    launchctl bootout "gui/$(id -u)/${label}" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6; do
+      launchctl print "gui/$(id -u)/${label}" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+  fi
+  rm -f "$plist"
+}
+
+ensure_login_item() {
+  local app_name="$1"
+  local app_path="/Applications/${app_name}.app"
+  [ -d "$app_path" ] || return 0
+  local existing
+  existing="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null || true)"
+  if printf '%s' "$existing" | grep -qw "$app_name"; then
+    ok "macOS 登录自启项已存在: ${app_name}"
+    return 0
+  fi
+  if osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"${app_path}\", hidden:true}" >/dev/null 2>&1; then
+    ok "已添加 macOS 登录自启项: ${app_name}（静默启动）"
+  else
+    warn "未能自动添加 ${app_name} 登录自启项（可在 系统设置 -> 通用 -> 登录项 手动添加）"
+  fi
+}
+
+remove_login_item() {
+  local app_name="$1"
+  local existing
+  existing="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null || true)"
+  if printf '%s' "$existing" | grep -qw "$app_name"; then
+    if osascript -e "tell application \"System Events\" to delete login item \"${app_name}\"" >/dev/null 2>&1; then
+      ok "已从 macOS 登录自启项移除: ${app_name}（极简零常驻模式无需启动）"
+    else
+      warn "未能自动移除 ${app_name} 登录项（请在 系统设置 -> 通用 -> 登录项 手动取消）"
+    fi
+  fi
 }
 
 read_manifest_field() {
@@ -164,6 +257,63 @@ get_mac_tls_fingerprint() {
 }
 
 detect_external_display_json() {
+  # 优先用零常驻 m1ddc 探测外接显示器（无需 BetterDisplay 后台进程）
+  if [ -x "$M1DDC_BIN" ]; then
+    local raw_m1 parsed_m1
+    raw_m1="$("$M1DDC_BIN" display list detailed 2>/dev/null || true)"
+    if [ -n "$raw_m1" ]; then
+      parsed_m1="$("$PYTHON_BIN" - "$raw_m1" <<'PY'
+import json, re, sys
+raw = sys.argv[1]
+blocks = []
+cur = None
+for line in raw.splitlines():
+    if re.match(r"^\[\d+\]\s+", line):
+        if cur:
+            blocks.append(cur)
+        cur = {"header": line.strip()}
+    elif cur is not None and line.strip().startswith("- ") and ":" in line:
+        k, v = line.strip()[2:].split(":", 1)
+        cur[k.strip()] = v.strip()
+if cur:
+    blocks.append(cur)
+
+def clean(v):
+    return "" if (not v or v == "(null)") else v
+
+# 优先匹配明确非内建屏（IO Location 非 /disp0@ 且名称非 Color LCD / Unknown Display）
+candidates = []
+for b in blocks:
+    io_loc = b.get("IO Location", "")
+    prod = clean(b.get("Product name", ""))
+    if "/disp0@" in io_loc:
+        continue
+    if prod in ("Color LCD",):
+        continue
+    candidates.append((0 if prod not in ("", "Unknown Display") else 1, b))
+
+candidates.sort(key=lambda x: x[0])
+if candidates:
+    b = candidates[0][1]
+    out = {
+        "uuid": clean(b.get("System UUID", "")),
+        "serial": clean(b.get("AN Serial", "")),
+        "productName": clean(b.get("Product name", "")),
+        "displayID": clean(b.get("Display ID", "")),
+        "name": clean(b.get("Product name", "")),
+    }
+    print(json.dumps(out, ensure_ascii=False))
+else:
+    print("{}")
+PY
+)"
+      if [ -n "$parsed_m1" ] && [ "$parsed_m1" != "{}" ]; then
+        printf "%s" "$parsed_m1"
+        return 0
+      fi
+    fi
+  fi
+
   local bd="/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
   if [ ! -x "$bd" ]; then
     printf "{}"
@@ -225,17 +375,39 @@ run_health_check() {
   local df_app="/Applications/Deskflow.app"
   local log_port
   log_port="$(read_manifest_field log_port "$LOG_PORT_DEFAULT")"
+  local ddc_tool
+  ddc_tool="$(read_manifest_field ddc_tool "")"
+  if [ -z "$ddc_tool" ]; then
+    if [ -x "$M1DDC_BIN" ]; then ddc_tool="m1ddc"; else ddc_tool="betterdisplay"; fi
+  fi
+  local core_mode
+  core_mode="$(read_manifest_field core_mode "")"
+  if [ -z "$core_mode" ]; then
+    if [ -f "$DF_PLIST_PATH" ]; then core_mode="launchd"; else core_mode="gui"; fi
+  fi
   local mac_ip
   mac_ip="$(detect_mac_lan_ip)"
   local mac_name
   mac_name="$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
 
   info "本机名称: ${mac_name} (${mac_name}.local) | 默认局域网 IP: ${mac_ip:-未检测到}"
+  info "运行架构: DDC=${ddc_tool} | Deskflow核心=${core_mode}"
 
-  if [ -x "$bd" ]; then
-    ok "BetterDisplay 已安装"
+  if [ "$ddc_tool" = "m1ddc" ]; then
+    if [ -x "$M1DDC_BIN" ]; then
+      ok "轻量零常驻切屏工具 m1ddc 已就绪: ${M1DDC_BIN}"
+    else
+      fail "配置为 m1ddc 模式，但未找到可执行文件: ${M1DDC_BIN}"
+    fi
+    if pgrep -x "BetterDisplay" >/dev/null 2>&1; then
+      info "提示: BetterDisplay 仍在后台运行（如不用其虚拟屏/亮度功能可手动退出以节省约 80MB 内存）"
+    fi
   else
-    fail "BetterDisplay 未安装: /Applications/BetterDisplay.app"
+    if [ -x "$bd" ]; then
+      ok "BetterDisplay 已安装"
+    else
+      fail "BetterDisplay 未安装: /Applications/BetterDisplay.app"
+    fi
   fi
 
   if [ -d "$df_app" ]; then
@@ -244,10 +416,26 @@ run_health_check() {
     fail "Deskflow 未安装: /Applications/Deskflow.app"
   fi
 
+  if [ "$core_mode" = "launchd" ]; then
+    if launchctl print "gui/$(id -u)/${DF_LAUNCH_LABEL}" >/dev/null 2>&1; then
+      ok "launchd 无头键鼠核心 (${DF_LAUNCH_LABEL}) 已加载"
+    else
+      fail "launchd 无头键鼠核心 (${DF_LAUNCH_LABEL}) 未加载（运行 bash setup-mac.sh --repair 可修复）"
+    fi
+  fi
+
   if pgrep -x "deskflow-core" >/dev/null 2>&1; then
-    ok "deskflow-core 正在运行 (PID: $(pgrep -x deskflow-core | tr '\n' ' '))"
+    local core_pid core_mem
+    core_pid="$(pgrep -x deskflow-core | head -n 1)"
+    core_mem="$(top -l 1 -pid "$core_pid" -stats pid,mem 2>/dev/null | awk -v p="$core_pid" '$1 == p {print $2; exit}' || true)"
+    if [ -z "$core_mem" ]; then
+      local core_rss_kb
+      core_rss_kb="$(ps -o rss= -p "$core_pid" 2>/dev/null | tr -d ' ' || echo 0)"
+      core_mem="$(( (core_rss_kb + 512) / 1024 ))M"
+    fi
+    ok "deskflow-core 正在运行 (PID: ${core_pid}, 物理内存约 ${core_mem})"
   else
-    warn "deskflow-core 当前未运行（请确认已打开 Deskflow 且已授权辅助功能/输入监控）"
+    warn "deskflow-core 当前未运行（请确认已授权辅助功能/输入监控，或运行 bash setup-mac.sh --repair）"
   fi
 
   if lsof -nP -iTCP:24800 -sTCP:LISTEN >/dev/null 2>&1; then
@@ -263,6 +451,12 @@ run_health_check() {
     warn "24800 端口未处于 LISTEN 状态"
   fi
 
+  if pmset -g assertions 2>/dev/null | grep -i "deskflow-core" | grep -q "PreventUserIdleDisplaySleep"; then
+    warn "deskflow-core 持有 PreventUserIdleDisplaySleep 防息屏锁（运行 bash setup-mac.sh --repair 可关闭 preventSleep）"
+  else
+    ok "电源锁检查通过：deskflow-core 未阻止显示器息屏"
+  fi
+
   local fp
   fp="$(get_mac_tls_fingerprint)"
   if [ -n "$fp" ]; then
@@ -273,12 +467,12 @@ run_health_check() {
 
   if launchctl print "gui/$(id -u)/${LAUNCH_LABEL}" >/dev/null 2>&1; then
     if curl -fsS --max-time 3 "http://127.0.0.1:${log_port}/health" >/dev/null 2>&1; then
-      ok "launchd 日志收集服务 (${LAUNCH_LABEL}) 运行正常，http://127.0.0.1:${log_port}/health OK"
+      ok "launchd 日志/热更新服务 (${LAUNCH_LABEL}) 运行正常，http://127.0.0.1:${log_port}/health OK"
     else
       fail "launchd 任务已加载，但 http://127.0.0.1:${log_port}/health 无响应"
     fi
   else
-    warn "launchd 日志收集服务 (${LAUNCH_LABEL}) 未加载"
+    warn "launchd 日志/热更新服务 (${LAUNCH_LABEL}) 未加载"
   fi
 
   local ext_json
@@ -287,9 +481,16 @@ run_health_check() {
     ok "检测到外接显示器: ${ext_json}"
     local ext_uuid cur_vcp
     ext_uuid="$("$PYTHON_BIN" -c 'import json,sys; print(json.loads(sys.argv[1]).get("uuid",""))' "$ext_json")"
-    if [ -n "$ext_uuid" ]; then
+    if [ "$ddc_tool" = "m1ddc" ] && [ -x "$M1DDC_BIN" ]; then
+      if [ -n "$ext_uuid" ]; then
+        cur_vcp="$("$M1DDC_BIN" display "uuid=${ext_uuid}" get input 2>/dev/null | tr -d '[:space:]' || true)"
+      else
+        cur_vcp="$("$M1DDC_BIN" get input 2>/dev/null | tr -d '[:space:]' || true)"
+      fi
+      info "当前外接显示器 VCP 0x60 读数 (m1ddc): ${cur_vcp:-读取失败（请检查显示器 DDC/CI 开关）}"
+    elif [ -x "$bd" ] && [ -n "$ext_uuid" ]; then
       cur_vcp="$("$bd" get -UUID="$ext_uuid" -vcp=inputSelect -ddc 2>/dev/null || true)"
-      info "当前外接显示器 VCP 0x60 读数: ${cur_vcp:-读取失败（请检查显示器 DDC/CI 开关）}"
+      info "当前外接显示器 VCP 0x60 读数 (BetterDisplay): ${cur_vcp:-读取失败（请检查显示器 DDC/CI 开关）}"
     fi
   else
     info "当前未连接外接显示器（仅内建屏幕）"
@@ -303,27 +504,37 @@ run_health_check() {
 
   local login_items
   login_items="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null || true)"
-  for app_label in "BetterDisplay" "Deskflow"; do
-    if printf '%s' "$login_items" | grep -q "$app_label"; then
-      ok "macOS 登录自启项已包含: ${app_label}"
+  if [ "$ddc_tool" = "betterdisplay" ]; then
+    if printf '%s' "$login_items" | grep -qw "BetterDisplay"; then
+      ok "macOS 登录自启项已包含: BetterDisplay"
     else
-      warn "macOS 登录自启项缺少: ${app_label}（运行 bash setup-mac.sh --repair 可自动补齐）"
+      warn "macOS 登录自启项缺少: BetterDisplay（运行 bash setup-mac.sh --repair 可自动补齐）"
     fi
-  done
+  fi
+  if [ "$core_mode" = "gui" ]; then
+    if printf '%s' "$login_items" | grep -qw "Deskflow"; then
+      ok "macOS 登录自启项已包含: Deskflow"
+    else
+      warn "macOS 登录自启项缺少: Deskflow（运行 bash setup-mac.sh --repair 可自动补齐）"
+    fi
+  else
+    ok "极简零常驻自启就绪：核心与热更新服务均由 launchd 托管（免 GUI 登录项常驻）"
+  fi
 
   printf "\n检查汇总：失败 %d 项，警告 %d 项。\n" "${#FAILURES[@]}" "${#WARNINGS[@]}"
   [ "${#FAILURES[@]}" -eq 0 ]
 }
 
 run_uninstall() {
-  info "开始卸载 Mac 端托管组件（不会删除 BetterDisplay.app / Deskflow.app 及配置备份）..."
+  info "开始卸载 Mac 端托管组件（不会删除 Deskflow.app / BetterDisplay.app 及配置备份）..."
   if [ "$DRY_RUN" -eq 1 ]; then
-    info "[DRY-RUN] 将停止并删除 ${PLIST_PATH}"
-    info "[DRY-RUN] 将删除 ${INSTALLED_LOG_SERVER}, ${SWITCH_SCRIPT}, ${MANIFEST_PATH}, ${BOOTSTRAP_PATH}"
+    info "[DRY-RUN] 将停止并删除 ${PLIST_PATH} 与 ${DF_PLIST_PATH}"
+    info "[DRY-RUN] 将删除 ${INSTALLED_LOG_SERVER}, ${M1DDC_BIN}, ${SWITCH_SCRIPT}, ${MANIFEST_PATH}, ${BOOTSTRAP_PATH}"
     exit 0
   fi
-  launchctl bootout "gui/$(id -u)/${LAUNCH_LABEL}" 2>/dev/null || true
-  rm -f "$PLIST_PATH" "$INSTALLED_LOG_SERVER" "$SWITCH_SCRIPT" "$MANIFEST_PATH" "$BOOTSTRAP_PATH"
+  unload_launch_agent "$LAUNCH_LABEL" "$PLIST_PATH"
+  unload_launch_agent "$DF_LAUNCH_LABEL" "$DF_PLIST_PATH"
+  rm -f "$INSTALLED_LOG_SERVER" "$M1DDC_BIN" "$SWITCH_SCRIPT" "$MANIFEST_PATH" "$BOOTSTRAP_PATH"
   if [ -f "$DESKFLOW_CONF" ]; then
     backup_file_if_exists "$DESKFLOW_CONF"
     "$PYTHON_BIN" - "$DESKFLOW_CONF" <<'PY'
@@ -384,12 +595,41 @@ PREV_LOG_TOKEN="$(read_manifest_field log_token "")"
 PREV_DISP_UUID="$(read_manifest_field display_uuid "")"
 PREV_DISP_SERIAL="$(read_manifest_field display_serial "")"
 PREV_DISP_PRODUCT="$(read_manifest_field display_product "")"
+PREV_DDC_TOOL="$(read_manifest_field ddc_tool "")"
+PREV_CORE_MODE="$(read_manifest_field core_mode "")"
+
+# 决定 DDC 切屏工具：Apple Silicon 优先零常驻 m1ddc（若无编译工具且未安装则自动回退 BetterDisplay），Intel 使用 BetterDisplay
+if [ -n "$CLI_DDC_TOOL" ]; then
+  DDC_TOOL="$CLI_DDC_TOOL"
+elif [ -n "$PREV_DDC_TOOL" ] && [ "$MODE" = "repair" ]; then
+  DDC_TOOL="$PREV_DDC_TOOL"
+elif [ "$ARCH" = "arm64" ] && { [ -x "$M1DDC_BIN" ] || { command -v clang >/dev/null 2>&1 && command -v make >/dev/null 2>&1; }; }; then
+  DDC_TOOL="m1ddc"
+else
+  DDC_TOOL="betterdisplay"
+fi
+
+if [ "$DDC_TOOL" = "m1ddc" ] && [ "$ARCH" != "arm64" ]; then
+  warn "m1ddc 仅支持 Apple Silicon (arm64)，当前架构 ${ARCH} 自动切换为 BetterDisplay。"
+  DDC_TOOL="betterdisplay"
+fi
+
+# 决定 Deskflow 运行模式：默认 launchd 无头模式（免 Qt6 GUI 常驻），支持 --gui-mode 切换回窗口模式
+if [ -n "$CLI_CORE_MODE" ]; then
+  CORE_MODE="$CLI_CORE_MODE"
+elif [ -n "$PREV_CORE_MODE" ] && [ "$MODE" = "repair" ]; then
+  CORE_MODE="$PREV_CORE_MODE"
+else
+  CORE_MODE="launchd"
+fi
 
 printf "\n${C_BOLD}=========================================================${C_RESET}\n"
-printf "${C_BOLD}   Mac + Win 单屏软 KVM 一键部署（Mac 服务端 v3）        ${C_RESET}\n"
+printf "${C_BOLD}   Mac + Win 单屏软 KVM 一键部署（Mac 服务端 v3.2）      ${C_RESET}\n"
 printf "${C_BOLD}=========================================================${C_RESET}\n"
 printf "检测到本机信息：\n"
-printf "  • Mac 架构    : %s (macOS %s -> BetterDisplay v%s)\n" "$ARCH" "$(sw_vers -productVersion)" "$BETTERDISPLAY_VER"
+printf "  • Mac 架构    : %s (macOS %s)\n" "$ARCH" "$(sw_vers -productVersion)"
+printf "  • 切屏引擎    : %s\n" "$( [ "$DDC_TOOL" = "m1ddc" ] && echo "m1ddc v${M1DDC_VER}（71KB 零常驻，~140ms 切屏）" || echo "BetterDisplay v${BETTERDISPLAY_VER}" )"
+printf "  • Deskflow模式: %s\n" "$( [ "$CORE_MODE" = "launchd" ] && echo "launchd 无头核心（免 Qt GUI 常驻，关闭防息屏锁）" || echo "Deskflow.app GUI 窗口模式" )"
 printf "  • Mac 名称    : %s (mDNS: %s)\n" "$MAC_NAME" "$MAC_MDNS"
 printf "  • 默认局域网IP: %s\n" "${MAC_IP:-未检测到（请连好 Wi-Fi/网线）}"
 printf "  • Python 3    : %s\n" "$PYTHON_BIN"
@@ -539,7 +779,67 @@ install_dmg_app() {
   ok "${app_name} 安装完成。"
 }
 
-install_dmg_app "BetterDisplay.app" "$BETTERDISPLAY_DMG_URL" "$BETTERDISPLAY_SHA256"
+install_m1ddc() {
+  if [ -x "$M1DDC_BIN" ] && "$M1DDC_BIN" display list >/dev/null 2>&1; then
+    ok "已安装轻量切屏工具 m1ddc (${M1DDC_BIN})，跳过编译。"
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    info "[DRY-RUN] 将下载 m1ddc v${M1DDC_VER} 源码校验 SHA-256 并编译安装到 ${M1DDC_BIN}"
+    return 0
+  fi
+
+  if ! command -v clang >/dev/null 2>&1 || ! command -v make >/dev/null 2>&1; then
+    warn "未检测到 Xcode Command Line Tools (clang/make)，无法编译 m1ddc，自动回退 BetterDisplay。"
+    DDC_TOOL="betterdisplay"
+    return 0
+  fi
+
+  local tmpdir tgz actual_sha src_dir
+  tmpdir="$(mktemp -d)"
+  tgz="${tmpdir}/m1ddc.tar.gz"
+
+  info "正在下载 m1ddc v${M1DDC_VER} 官方源码..."
+  curl -fL --retry 2 --progress-bar "$M1DDC_URL" -o "$tgz"
+
+  actual_sha="$(shasum -a 256 "$tgz" | awk '{print $1}' | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual_sha" != "$M1DDC_SHA256" ]; then
+    rm -rf "$tmpdir"
+    echo "[FAIL] m1ddc SHA-256 校验失败！期望: ${M1DDC_SHA256}，实际: ${actual_sha}" >&2
+    exit 1
+  fi
+  ok "m1ddc SHA-256 完整性校验通过。"
+
+  tar -xzf "$tgz" -C "$tmpdir"
+  src_dir="$(find "$tmpdir" -maxdepth 1 -type d -name "m1ddc-*" | head -n 1)"
+  if [ -z "$src_dir" ] || [ ! -f "${src_dir}/Makefile" ]; then
+    rm -rf "$tmpdir"
+    echo "[FAIL] m1ddc 源码解压异常" >&2
+    exit 1
+  fi
+
+  info "正在本地编译 m1ddc（约 2 秒）..."
+  if ! (cd "$src_dir" && make >/dev/null 2>&1); then
+    rm -rf "$tmpdir"
+    echo "[FAIL] m1ddc 编译失败（请检查 xcode-select --install）" >&2
+    exit 1
+  fi
+
+  mkdir -p "$BIN_DIR"
+  chmod 700 "$BIN_DIR" || true
+  cp "${src_dir}/m1ddc" "$M1DDC_BIN"
+  chmod 755 "$M1DDC_BIN"
+  rm -rf "$tmpdir"
+  ok "m1ddc v${M1DDC_VER} 编译并安装完成: ${M1DDC_BIN}"
+}
+
+if [ "$DDC_TOOL" = "m1ddc" ]; then
+  install_m1ddc
+fi
+if [ "$DDC_TOOL" = "betterdisplay" ]; then
+  install_dmg_app "BetterDisplay.app" "$BETTERDISPLAY_DMG_URL" "$BETTERDISPLAY_SHA256"
+fi
 install_dmg_app "Deskflow.app" "$DESKFLOW_DMG_URL" "$DESKFLOW_SHA256"
 
 # 检测外接显示器持久化标识（若未连接则保留 manifest 中已保存的标识）
@@ -559,16 +859,25 @@ else
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  info "[DRY-RUN] 计划配置：MAC_NAME=${MAC_NAME}, WIN_NAME=${WIN_NAME}, WIN_DDC=${WIN_DDC}, MAC_DDC=${MAC_DDC}, LOG_PORT=${LOG_PORT}"
+  info "[DRY-RUN] 计划配置：MAC_NAME=${MAC_NAME}, WIN_NAME=${WIN_NAME}, WIN_DDC=${WIN_DDC}, MAC_DDC=${MAC_DDC}, LOG_PORT=${LOG_PORT}, DDC_TOOL=${DDC_TOOL}, CORE_MODE=${CORE_MODE}"
   info "[DRY-RUN] 将备份并更新: ${SWITCH_SCRIPT}, ${SERVER_CONF}, ${DESKFLOW_CONF}"
-  info "[DRY-RUN] 将安装 launchd 服务: ${PLIST_PATH}"
+  info "[DRY-RUN] 将安装 launchd 服务: ${PLIST_PATH}$( [ "$CORE_MODE" = "launchd" ] && echo " 与 ${DF_PLIST_PATH}" )"
   info "[DRY-RUN] 将写入清单: ${MANIFEST_PATH} 与 ${BOOTSTRAP_PATH}"
   exit 0
 fi
 
-# 2. 写配置前先优雅停止 Deskflow，避免运行中覆盖或配置不生效
+# 2. 写配置前先优雅停止 launchd 托管核心及 GUI 进程，避免运行中覆盖或 KeepAlive 抢先拉起
 mkdir -p "$DF_DIR" "$BIN_DIR" "$LOG_DIR" "$BACKUP_DIR"
 chmod 700 "$BIN_DIR" "$LOG_DIR" "$BACKUP_DIR" || true
+
+if launchctl print "gui/$(id -u)/${DF_LAUNCH_LABEL}" >/dev/null 2>&1; then
+  info "正在暂停 launchd 托管的 deskflow-core 以安全更新配置..."
+  launchctl bootout "gui/$(id -u)/${DF_LAUNCH_LABEL}" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do
+    launchctl print "gui/$(id -u)/${DF_LAUNCH_LABEL}" >/dev/null 2>&1 || break
+    sleep 0.5
+  done
+fi
 
 if pgrep -f "Deskflow|deskflow-core" >/dev/null 2>&1; then
   info "正在优雅停止运行中的 Deskflow 进程以安全更新配置..."
@@ -586,12 +895,14 @@ backup_file_if_exists "$SWITCH_SCRIPT"
 backup_file_if_exists "$SERVER_CONF"
 backup_file_if_exists "$DESKFLOW_CONF"
 
-# 3. 写入带前读校验、回读校验、重试、结构化日志和失败告警的 switch-to-win.sh
+# 3. 写入带前读校验、回读校验、重试、结构化日志和失败告警的 switch-to-win.sh（支持 m1ddc 零常驻 + BetterDisplay 回退）
 cat > "$SWITCH_SCRIPT" <<EOF
 #!/usr/bin/env bash
-# 由 Deskflow 在离开 Mac 时自动触发：通过 BetterDisplay 切换外接显示器到 Windows 信号源（v3）
+# 由 Deskflow 在离开 Mac 时自动触发：切换外接显示器到 Windows 信号源（v3.2：m1ddc 零常驻优先 / BetterDisplay 回退）
 set -u
 
+DDC_TOOL="${DDC_TOOL}"
+M1DDC="${M1DDC_BIN}"
 BD="/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
 TARGET_DDC="${WIN_DDC}"
 MAC_DDC="${MAC_DDC}"
@@ -609,7 +920,7 @@ fi
 
 ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
 notify_fail() {
-  osascript -e "display notification \"\$1\" with title \"MacWinKVM 切屏失败\"" >/dev/null 2>&1 || true
+  /usr/bin/osascript -e "display notification \"\$1\" with title \"MacWinKVM 切屏失败\"" >/dev/null 2>&1 || true
 }
 vcp_matches() {
   local raw="\$1" target="\$2"
@@ -620,9 +931,91 @@ vcp_matches() {
 }
 
 START_MS="\$(date +%s)000"
+
+# ========== 路径 A：m1ddc（零后台常驻，约 140ms 完成 DDC 切屏） ==========
+if [ "\$DDC_TOOL" = "m1ddc" ] && [ -x "\$M1DDC" ]; then
+  SEL_ARGS=()
+  SEL_LABEL="default"
+  if [ -n "\$DISPLAY_UUID" ]; then
+    SEL_ARGS=(display "uuid=\${DISPLAY_UUID}")
+    SEL_LABEL="uuid=\${DISPLAY_UUID}"
+  elif [ -n "\$DISPLAY_SERIAL" ]; then
+    SEL_ARGS=(display "serial=\${DISPLAY_SERIAL}")
+    SEL_LABEL="serial=\${DISPLAY_SERIAL}"
+  fi
+
+  m1ddc_get_input() {
+    if [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+      "\$M1DDC" "\${SEL_ARGS[@]}" get input 2>/dev/null | tr -d '[:space:]' || true
+    else
+      "\$M1DDC" get input 2>/dev/null | tr -d '[:space:]' || true
+    fi
+  }
+
+  m1ddc_set_input() {
+    if [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+      "\$M1DDC" "\${SEL_ARGS[@]}" set input "\$TARGET_DDC" 2>&1
+    else
+      "\$M1DDC" set input "\$TARGET_DDC" 2>&1
+    fi
+  }
+
+  BEFORE="\$(m1ddc_get_input)"
+  # 若更换视频接口导致 UUID 变化，自动按序列号 -> 默认外接屏回退
+  if [ -z "\$BEFORE" ] && [ -n "\$DISPLAY_UUID" ] && [ -n "\$DISPLAY_SERIAL" ]; then
+    SEL_ARGS=(display "serial=\${DISPLAY_SERIAL}")
+    SEL_LABEL="serial=\${DISPLAY_SERIAL}"
+    BEFORE="\$(m1ddc_get_input)"
+  fi
+  if [ -z "\$BEFORE" ] && [ "\${#SEL_ARGS[@]}" -gt 0 ]; then
+    SEL_ARGS=()
+    SEL_LABEL="default"
+    BEFORE="\$(m1ddc_get_input)"
+  fi
+
+  if vcp_matches "\$BEFORE" "\$TARGET_DDC"; then
+    echo "\$(ts) status=ALREADY_SET tool=m1ddc selector=\${SEL_LABEL} target=\${TARGET_DDC} before=\${BEFORE}" >> "\$LOG_FILE"
+    exit 0
+  fi
+
+  SET_RC=0
+  SET_OUT="\$(m1ddc_set_input)" || SET_RC=\$?
+  sleep 0.35
+  AFTER="\$(m1ddc_get_input)"
+
+  # 若命令失败或回读仍停留在 Mac 原输入口，再重试一次
+  if [ "\$SET_RC" -ne 0 ] || vcp_matches "\$AFTER" "\$MAC_DDC"; then
+    SET_RC=0
+    SET_OUT="\$(m1ddc_set_input)" || SET_RC=\$?
+    sleep 0.35
+    AFTER="\$(m1ddc_get_input)"
+  fi
+
+  END_MS="\$(date +%s)000"
+  ELAPSED=\$(( END_MS - START_MS ))
+  CLEAN_OUT="\$(printf '%s' "\$SET_OUT" | tr '\n' ' ' | cut -c1-160)"
+
+  if [ "\$SET_RC" -ne 0 ]; then
+    echo "\$(ts) status=FAILED tool=m1ddc rc=\${SET_RC} selector=\${SEL_LABEL} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-?} elapsedMs=\${ELAPSED} out=\"\${CLEAN_OUT}\"" >> "\$LOG_FILE"
+    notify_fail "m1ddc 切屏命令失败 (rc=\${SET_RC})，请检查显示器 DDC/CI"
+    exit 1
+  elif vcp_matches "\$AFTER" "\$TARGET_DDC"; then
+    echo "\$(ts) status=OK_VERIFIED tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    exit 0
+  elif vcp_matches "\$AFTER" "\$MAC_DDC"; then
+    echo "\$(ts) status=FAILED_STILL_ON_MAC tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    notify_fail "显示器仍停留在 Mac 输入源(\${AFTER})，目标(\${TARGET_DDC})未生效"
+    exit 1
+  else
+    echo "\$(ts) status=OK_SIGNAL_SWITCHED tool=m1ddc rc=0 selector=\${SEL_LABEL} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-disconnected} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+    exit 0
+  fi
+fi
+
+# ========== 路径 B：BetterDisplay 回退（Intel Mac 或 --ddc-tool betterdisplay） ==========
 if [ ! -x "\$BD" ]; then
-  echo "\$(ts) status=FAILED reason=betterdisplay_missing target=\${TARGET_DDC}" >> "\$LOG_FILE"
-  notify_fail "未找到 BetterDisplay，请检查安装"
+  echo "\$(ts) status=FAILED reason=ddc_tool_missing target=\${TARGET_DDC}" >> "\$LOG_FILE"
+  notify_fail "未找到 m1ddc 或 BetterDisplay，请重新运行 setup-mac.sh --repair"
   exit 1
 fi
 
@@ -634,7 +1027,6 @@ elif [ -n "\$DISPLAY_SERIAL" ]; then
 elif [ -n "\$DISPLAY_PRODUCT" ]; then
   SELECTOR="-productName=\${DISPLAY_PRODUCT}"
 else
-  # 动态识别第一个非内建显示器（优先 python3，不可用时使用 awk 回退）
   IDS_RAW="\$("\$BD" get -identifiers 2>/dev/null || true)"
   PY="\$(command -v python3 2>/dev/null || ([ -x /usr/bin/python3 ] && echo /usr/bin/python3) || true)"
   if [ -n "\$PY" ] && [ -n "\$IDS_RAW" ]; then
@@ -658,14 +1050,14 @@ for d in items:
 fi
 
 if [ -z "\$SELECTOR" ]; then
-  echo "\$(ts) status=FAILED reason=no_external_display target=\${TARGET_DDC}" >> "\$LOG_FILE"
+  echo "\$(ts) status=FAILED tool=betterdisplay reason=no_external_display target=\${TARGET_DDC}" >> "\$LOG_FILE"
   notify_fail "未检测到外接显示器，切屏未执行"
   exit 1
 fi
 
 BEFORE="\$("\$BD" get "\$SELECTOR" -vcp=inputSelect -ddc 2>/dev/null | tr -d '[:space:]' || true)"
 if vcp_matches "\$BEFORE" "\$TARGET_DDC"; then
-  echo "\$(ts) status=ALREADY_SET selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE}" >> "\$LOG_FILE"
+  echo "\$(ts) status=ALREADY_SET tool=betterdisplay selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE}" >> "\$LOG_FILE"
   exit 0
 fi
 
@@ -680,7 +1072,6 @@ fi
 sleep 0.35
 AFTER="\$("\$BD" get "\$SELECTOR" -vcp=inputSelect -ddc 2>/dev/null | tr -d '[:space:]' || true)"
 
-# 若命令本身失败，或回读仍停留在 Mac 原输入口，再重试一次
 if [ "\$SET_RC" -ne 0 ] || vcp_matches "\$AFTER" "\$MAC_DDC"; then
   SET_RC=0
   SET_OUT="\$("\$BD" set "\$SELECTOR" -vcp=inputSelect -ddc -value="\$TARGET_DDC" 2>&1)" || SET_RC=\$?
@@ -693,19 +1084,18 @@ ELAPSED=\$(( END_MS - START_MS ))
 CLEAN_OUT="\$(printf '%s' "\$SET_OUT" | tr '\n' ' ' | cut -c1-160)"
 
 if [ "\$SET_RC" -ne 0 ]; then
-  echo "\$(ts) status=FAILED rc=\${SET_RC} selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-?} elapsedMs=\${ELAPSED} out=\"\${CLEAN_OUT}\"" >> "\$LOG_FILE"
+  echo "\$(ts) status=FAILED tool=betterdisplay rc=\${SET_RC} selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-?} elapsedMs=\${ELAPSED} out=\"\${CLEAN_OUT}\"" >> "\$LOG_FILE"
   notify_fail "BetterDisplay 切屏命令失败 (rc=\${SET_RC})，请检查 DDC/CI"
   exit 1
 elif vcp_matches "\$AFTER" "\$TARGET_DDC"; then
-  echo "\$(ts) status=OK_VERIFIED rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+  echo "\$(ts) status=OK_VERIFIED tool=betterdisplay rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
   exit 0
 elif vcp_matches "\$AFTER" "\$MAC_DDC"; then
-  echo "\$(ts) status=FAILED_STILL_ON_MAC rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+  echo "\$(ts) status=FAILED_STILL_ON_MAC tool=betterdisplay rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
   notify_fail "显示器仍停留在 Mac 输入源(\${AFTER})，目标(\${TARGET_DDC})未生效"
   exit 1
 else
-  # 切走后 HDMI 热插拔断开导致无法回读属于常见正常现象
-  echo "\$(ts) status=OK_SIGNAL_SWITCHED rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-disconnected} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
+  echo "\$(ts) status=OK_SIGNAL_SWITCHED tool=betterdisplay rc=0 selector=\${SELECTOR} target=\${TARGET_DDC} before=\${BEFORE:-?} after=\${AFTER:-disconnected} elapsedMs=\${ELAPSED}" >> "\$LOG_FILE"
   exit 0
 fi
 EOF
@@ -728,13 +1118,13 @@ section: options
 end
 EOF
 
-# 5. 非破坏性合并更新 Deskflow.conf（保留现有 [gui] / [internalConfig] / lastVersion）
-"$PYTHON_BIN" - "$DESKFLOW_CONF" "$MAC_NAME" "$WIN_NAME" "$SWITCH_SCRIPT" "$SERVER_CONF" "$DF_DIR" <<'PY'
+# 5. 非破坏性合并更新 Deskflow.conf（保留现有 [gui] / [internalConfig] / lastVersion；关闭防息屏锁与冗余 Info 日志）
+"$PYTHON_BIN" - "$DESKFLOW_CONF" "$MAC_NAME" "$WIN_NAME" "$SWITCH_SCRIPT" "$SERVER_CONF" "$DF_DIR" "$CORE_MODE" <<'PY'
 import pathlib, sys
 from collections import OrderedDict
 
 conf_path = pathlib.Path(sys.argv[1])
-mac_name, win_name, switch_script, server_conf, df_dir = sys.argv[2:7]
+mac_name, win_name, switch_script, server_conf, df_dir, core_mode = sys.argv[2:8]
 
 sections: "OrderedDict[str, OrderedDict[str, str]]" = OrderedDict()
 current = None
@@ -764,14 +1154,17 @@ set_kv("core", "coreMode", "2")
 set_kv("core", "enableExitCommand", "true")
 set_kv("core", "exitCommand", switch_script)
 set_kv("core", "port", "24800")
-set_kv("core", "preventSleep", "true")
+# 关闭防息屏电源锁（消除 PreventUserIdleDisplaySleep，避免长期阻断显示休眠与能耗）
+set_kv("core", "preventSleep", "false")
 
 set_kv("gui", "autoHide", "true", only_if_missing=True)
 set_kv("gui", "closeToTray", "true", only_if_missing=True)
-set_kv("gui", "startCoreWithGui", "true")
+set_kv("gui", "logExpanded", "false")
+# launchd 托管模式下手动打开 GUI 时不抢占 24800 端口；GUI 模式下自动拉起核心
+set_kv("gui", "startCoreWithGui", "false" if core_mode == "launchd" else "true")
 
 set_kv("log", "file", f"{df_dir}/deskflow.log")
-set_kv("log", "level", "Info")
+set_kv("log", "level", "Warning")
 set_kv("log", "toFile", "true")
 
 set_kv("server", "externalConfig", "true")
@@ -788,10 +1181,10 @@ tmp = conf_path.with_suffix(".conf.tmp")
 tmp.write_text("\n".join(out_lines), encoding="utf-8")
 tmp.replace(conf_path)
 PY
-ok "已安全合并写入 Deskflow.conf（保留原有 GUI 状态与历史配置）。"
+ok "已安全合并写入 Deskflow.conf（已关闭 preventSleep 防息屏锁并将日志降噪为 Warning）。"
 
-# 6. 先写入初始 manifest（含随机 Token 与源目录供局域网热更新使用），供 launchd 日志服务加载
-"$PYTHON_BIN" - "$MANIFEST_PATH" "$MAC_NAME" "$MAC_MDNS" "$MAC_IP" "$WIN_NAME" "$WIN_DDC" "$MAC_DDC" "$LOG_PORT" "$LOG_TOKEN" "$DESKFLOW_VER" "$BETTERDISPLAY_VER" "$DISP_UUID" "$DISP_SERIAL" "$DISP_PRODUCT" "$SCRIPT_DIR" <<'PY'
+# 6. 先写入初始 manifest（含随机 Token、运行模式与源目录供局域网热更新使用），供 launchd 服务加载
+"$PYTHON_BIN" - "$MANIFEST_PATH" "$MAC_NAME" "$MAC_MDNS" "$MAC_IP" "$WIN_NAME" "$WIN_DDC" "$MAC_DDC" "$LOG_PORT" "$LOG_TOKEN" "$DESKFLOW_VER" "$BETTERDISPLAY_VER" "$DISP_UUID" "$DISP_SERIAL" "$DISP_PRODUCT" "$SCRIPT_DIR" "$DDC_TOOL" "$CORE_MODE" "$M1DDC_VER" <<'PY'
 import datetime, json, os, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 data = {
@@ -811,6 +1204,9 @@ data = {
     "display_serial": sys.argv[13],
     "display_product": sys.argv[14],
     "source_dir": sys.argv[15],
+    "ddc_tool": sys.argv[16],
+    "core_mode": sys.argv[17],
+    "m1ddc_version": sys.argv[18],
 }
 tmp = p.with_suffix(".json.tmp")
 tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -818,7 +1214,7 @@ os.chmod(tmp, 0o600)
 tmp.replace(p)
 PY
 
-# 7. 安装并启动 launchd 日志收集服务
+# 7. 安装并启动低开销 launchd 日志/热更新服务（ProcessType=Background + Nice=10，零 fork 私有网段监听）
 if [ -f "${SCRIPT_DIR}/mac-log-server.py" ]; then
   cp "${SCRIPT_DIR}/mac-log-server.py" "$INSTALLED_LOG_SERVER"
   chmod 700 "$INSTALLED_LOG_SERVER"
@@ -841,6 +1237,12 @@ if [ -f "${SCRIPT_DIR}/mac-log-server.py" ]; then
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Nice</key>
+  <integer>10</integer>
   <key>StandardOutPath</key>
   <string>${LOG_DIR}/log-server.out.log</string>
   <key>StandardErrorPath</key>
@@ -848,15 +1250,7 @@ if [ -f "${SCRIPT_DIR}/mac-log-server.py" ]; then
 </dict>
 </plist>
 EOF
-  if launchctl print "gui/$(id -u)/${LAUNCH_LABEL}" >/dev/null 2>&1; then
-    launchctl bootout "gui/$(id -u)/${LAUNCH_LABEL}" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6; do
-      launchctl print "gui/$(id -u)/${LAUNCH_LABEL}" >/dev/null 2>&1 || break
-      sleep 0.5
-    done
-  fi
-  launchctl bootstrap "gui/$(id -u)" "$PLIST_PATH" 2>/dev/null || launchctl kickstart -k "gui/$(id -u)/${LAUNCH_LABEL}" >/dev/null 2>&1
-  launchctl kickstart -k "gui/$(id -u)/${LAUNCH_LABEL}" >/dev/null 2>&1 || true
+  reload_launch_agent "$LAUNCH_LABEL" "$PLIST_PATH"
 
   LOG_OK=0
   for _ in 1 2 3 4 5 6; do
@@ -867,39 +1261,94 @@ EOF
     sleep 0.5
   done
   if [ "$LOG_OK" -eq 1 ]; then
-    ok "launchd 日志收集服务已启动并自检通过 (http://127.0.0.1:${LOG_PORT}/health)"
+    ok "launchd 日志/热更新服务已启动并自检通过 (http://127.0.0.1:${LOG_PORT}/health)"
   else
-    fail "launchd 日志收集服务启动失败，请查看 ${LOG_DIR}/log-server.err.log"
+    fail "launchd 日志/热更新服务启动失败，请查看 ${LOG_DIR}/log-server.err.log"
   fi
 else
   warn "未在 ${SCRIPT_DIR} 找到 mac-log-server.py，跳过日志服务安装。"
 fi
 
-# 8. 配置 macOS 开机登录项（幂等去重）并重启 BetterDisplay 与 Deskflow
-ensure_login_item() {
-  local app_name="$1"
-  local app_path="/Applications/${app_name}.app"
-  [ -d "$app_path" ] || return 0
-  local existing
-  existing="$(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null || true)"
-  if printf '%s' "$existing" | grep -qw "$app_name"; then
-    ok "macOS 登录自启项已存在: ${app_name}"
-    return 0
+# 8. 按所选模式配置自启并启动服务（极简零常驻：退出并移出 BetterDisplay/Deskflow GUI，由 launchd 托管 deskflow-core）
+if [ "$DDC_TOOL" = "m1ddc" ]; then
+  remove_login_item "BetterDisplay"
+  if pgrep -x "BetterDisplay" >/dev/null 2>&1; then
+    info "正在退出不再需要常驻的 BetterDisplay（保留 /Applications/BetterDisplay.app，可按需自行卸载）..."
+    osascript -e 'tell application "BetterDisplay" to quit' >/dev/null 2>&1 || true
+    for _ in 1 2 3 4; do
+      pgrep -x "BetterDisplay" >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    pkill -x "BetterDisplay" 2>/dev/null || true
+    ok "BetterDisplay 已退出（释放约 80MB 内存与后台唤醒）。"
   fi
-  if osascript -e "tell application \"System Events\" to make login item at end with properties {path:\"${app_path}\", hidden:true}" >/dev/null 2>&1; then
-    ok "已添加 macOS 登录自启项: ${app_name}（静默启动）"
-  else
-    warn "未能自动添加 ${app_name} 登录自启项（可在 系统设置 -> 通用 -> 登录项 手动添加）"
+else
+  ensure_login_item "BetterDisplay"
+  info "正在启动 BetterDisplay..."
+  open -a "BetterDisplay" || warn "无法自动启动 BetterDisplay"
+  sleep 1
+fi
+
+if [ "$CORE_MODE" = "launchd" ]; then
+  remove_login_item "Deskflow"
+
+  # 首次在全新 Mac 安装时，若尚无 TLS 证书，短暂拉起一次 Deskflow.app 自动签发 deskflow.pem 后退出
+  if [ ! -f "${DF_DIR}/tls/deskflow.pem" ]; then
+    info "首次安装未检测到 TLS 证书，短暂启动 Deskflow 生成 deskflow.pem..."
+    open -a "Deskflow" >/dev/null 2>&1 || true
+    for _ in 1 2 3 4 5 6; do
+      [ -f "${DF_DIR}/tls/deskflow.pem" ] && break
+      sleep 1
+    done
+    osascript -e 'tell application "Deskflow" to quit' >/dev/null 2>&1 || true
+    sleep 1
+    pkill -x "deskflow-core" 2>/dev/null || true
+    pkill -x "Deskflow" 2>/dev/null || true
   fi
-}
 
-ensure_login_item "BetterDisplay"
-ensure_login_item "Deskflow"
-
-info "正在启动 BetterDisplay 与 Deskflow..."
-open -a "BetterDisplay" || warn "无法自动启动 BetterDisplay"
-sleep 1
-open -a "Deskflow" || warn "无法自动启动 Deskflow"
+  mkdir -p "$HOME/Library/LaunchAgents"
+  cat > "$DF_PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${DF_LAUNCH_LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Applications/Deskflow.app/Contents/MacOS/deskflow-core</string>
+    <string>server</string>
+    <string>--settings</string>
+    <string>${DESKFLOW_CONF}</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>3</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>${LOG_DIR}/deskflow-core.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>${LOG_DIR}/deskflow-core.err.log</string>
+</dict>
+</plist>
+EOF
+  info "正在以 launchd 无头模式启动 deskflow-core (${DF_LAUNCH_LABEL})..."
+  reload_launch_agent "$DF_LAUNCH_LABEL" "$DF_PLIST_PATH"
+else
+  unload_launch_agent "$DF_LAUNCH_LABEL" "$DF_PLIST_PATH"
+  ensure_login_item "Deskflow"
+  info "正在以 GUI 模式启动 Deskflow..."
+  open -a "Deskflow" || warn "无法自动启动 Deskflow"
+fi
 
 DF_READY=0
 for _ in 1 2 3 4 5 6 7 8; do
@@ -913,7 +1362,7 @@ done
 if [ "$DF_READY" -eq 1 ]; then
   ok "Deskflow 服务端已就绪，24800 端口监听正常。"
 else
-  warn "Deskflow 已启动，但 8 秒内未检测到 24800 监听（如为首次运行，请在系统弹窗授予【辅助功能】与【输入监控】权限）。"
+  warn "Deskflow 已启动，但 8 秒内未检测到 24800 监听（如为首次运行，请在系统设置授予 Deskflow【辅助功能】与【输入监控】权限，或临时运行 --gui-mode 触发系统授权弹窗）。"
 fi
 
 # 9. 读取 Mac TLS 指纹，回写 manifest 并生成 win-bootstrap.json（供拷贝到 Windows 自动配对）
@@ -959,6 +1408,7 @@ else
 fi
 printf "${C_BOLD}=========================================================${C_RESET}\n"
 printf "关键路径与状态：\n"
+printf "  • 运行架构 : DDC=%s | Deskflow核心=%s\n" "$DDC_TOOL" "$CORE_MODE"
 printf "  • 主配置   : %s\n" "$DESKFLOW_CONF"
 printf "  • 热键配置 : %s\n" "$SERVER_CONF"
 printf "  • 切屏脚本 : %s (目标输入: %s，日志: %s/switch-to-win.log)\n" "$SWITCH_SCRIPT" "$WIN_DDC" "$LOG_DIR"

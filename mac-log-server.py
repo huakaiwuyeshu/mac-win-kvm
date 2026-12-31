@@ -114,35 +114,93 @@ def resolve_token_and_port() -> tuple[str, int]:
 def is_private_or_loopback(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
+        # 排除 Clash/Mihomo TUN 常用基准网段 198.18.0.0/15
+        if ip in ipaddress.ip_network("198.18.0.0/15"):
+            return False
         return ip.is_loopback or ip.is_private or ip.is_link_local
     except ValueError:
         return False
 
 
-def detect_default_lan_ip() -> str:
+def is_real_lan_ipv4(ip_str: str) -> bool:
     try:
-        r = subprocess.run(["route", "-n", "get", "default"], capture_output=True, text=True, timeout=3)
-        iface = ""
-        for line in r.stdout.splitlines():
-            if "interface:" in line:
-                iface = line.split("interface:", 1)[1].strip()
-                break
-        if iface:
-            ip_r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
-            ip = ip_r.stdout.strip()
-            if ip and is_private_or_loopback(ip):
-                return ip
+        ip = ipaddress.ip_address(ip_str)
+        if ip.version != 4 or ip.is_loopback or ip.is_link_local:
+            return False
+        if ip in ipaddress.ip_network("198.18.0.0/15"):
+            return False
+        return ip.is_private
+    except ValueError:
+        return False
+
+
+def detect_lan_ipv4s_zero_fork() -> list[str]:
+    """零子进程 fork 获取本机所有真实局域网 RFC1918 IPv4（排除回环与 Clash/TUN 198.18/15）。"""
+    found: list[str] = []
+    # 1) 优先用纯 Python UDP 路由表探测默认私有出口（0.03ms，不发包，不 fork）
+    for probe in ("192.168.255.254", "10.255.255.254", "172.16.255.254"):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect((probe, 80))
+            ip = s.getsockname()[0]
+            if is_real_lan_ipv4(ip) and ip not in found:
+                found.append(ip)
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+    # 2) 通过 macOS libc getifaddrs 零 fork 枚举其余物理网卡私有 IP（如同时连网线 en7 + Wi-Fi en0）
+    try:
+        import ctypes
+        import ctypes.util
+
+        class _SockAddrIn(ctypes.Structure):
+            _fields_ = [
+                ("sin_len", ctypes.c_uint8),
+                ("sin_family", ctypes.c_uint8),
+                ("sin_port", ctypes.c_uint16),
+                ("sin_addr", ctypes.c_ubyte * 4),
+            ]
+
+        class _IfAddrs(ctypes.Structure):
+            pass
+
+        _IfAddrs._fields_ = [
+            ("ifa_next", ctypes.POINTER(_IfAddrs)),
+            ("ifa_name", ctypes.c_char_p),
+            ("ifa_flags", ctypes.c_uint),
+            ("ifa_addr", ctypes.POINTER(_SockAddrIn)),
+        ]
+
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "/usr/lib/libSystem.B.dylib")
+        libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+        libc.getifaddrs.restype = ctypes.c_int
+        libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+        libc.freeifaddrs.restype = None
+        ptr = ctypes.POINTER(_IfAddrs)()
+        if libc.getifaddrs(ctypes.byref(ptr)) == 0:
+            try:
+                cur = ptr
+                while cur:
+                    ifa = cur.contents
+                    name = (ifa.ifa_name or b"").decode("ascii", errors="ignore")
+                    if bool(ifa.ifa_addr) and ifa.ifa_addr.contents.sin_family == socket.AF_INET:
+                        if not name.startswith(("lo", "utun", "awdl", "llw", "bridge")):
+                            ip_s = socket.inet_ntoa(bytes(ifa.ifa_addr.contents.sin_addr))
+                            if is_real_lan_ipv4(ip_s) and ip_s not in found:
+                                found.append(ip_s)
+                    cur = ifa.ifa_next
+            finally:
+                libc.freeifaddrs(ptr)
     except Exception:
         pass
-    for iface in ("en0", "en1"):
-        try:
-            ip_r = subprocess.run(["ipconfig", "getifaddr", iface], capture_output=True, text=True, timeout=3)
-            ip = ip_r.stdout.strip()
-            if ip and is_private_or_loopback(ip):
-                return ip
-        except Exception:
-            pass
-    return ""
+    return found
+
+
+def detect_default_lan_ip() -> str:
+    ips = detect_lan_ipv4s_zero_fork()
+    return ips[0] if ips else ""
 
 
 def run_cmd(cmd: list[str], timeout: int = 5) -> str:
@@ -164,9 +222,15 @@ def collect_mac_snapshot() -> str:
     parts.append(run_cmd(["pgrep", "-fl", "Deskflow|deskflow"]) or "(none)")
     parts.append(run_cmd(["lsof", "-nP", "-iTCP:24800"]) or "(port 24800 not open)")
 
-    parts.append("\n--- [Mac] BetterDisplay Identifiers & External DDC ---")
+    parts.append("\n--- [Mac] External Display & DDC ---")
+    m1ddc = DF_DIR / "bin/m1ddc"
     bd = "/Applications/BetterDisplay.app/Contents/MacOS/BetterDisplay"
-    if os.path.exists(bd):
+    if m1ddc.exists() and os.access(m1ddc, os.X_OK):
+        parts.append("[m1ddc display list detailed]\n" + run_cmd([str(m1ddc), "display", "list", "detailed"]))
+        disp_uuid = str(manifest.get("display_uuid", "") or "")
+        cmd = [str(m1ddc), "display", f"uuid={disp_uuid}", "get", "input"] if disp_uuid else [str(m1ddc), "get", "input"]
+        parts.append(f"m1ddc VCP 0x60 current={run_cmd(cmd)}")
+    elif os.path.exists(bd):
         ids_raw = run_cmd([bd, "get", "-identifiers"])
         parts.append(ids_raw[:1500] if ids_raw else "(empty)")
         try:
@@ -184,7 +248,7 @@ def collect_mac_snapshot() -> str:
         except Exception as e:
             parts.append(f"(parse err: {e})")
     else:
-        parts.append("BetterDisplay not installed")
+        parts.append("No DDC tool installed (m1ddc / BetterDisplay)")
 
     parts.append("\n--- [Mac] Switch-to-Win Script Log (last 40 lines) ---")
     if SWITCH_LOG.exists():
@@ -529,8 +593,7 @@ def main() -> int:
         bind_addr(args.bind)
     else:
         bind_addr("127.0.0.1")
-        lan_ip = detect_default_lan_ip()
-        if lan_ip and lan_ip != "127.0.0.1":
+        for lan_ip in detect_lan_ipv4s_zero_fork():
             bind_addr(lan_ip)
 
     if not servers:
@@ -549,19 +612,19 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
 
-    # 动态跟踪 DHCP / Wi-Fi 切换，避免绑定 0.0.0.0 又能自动适配局域网 IP 变化
+    # 低频零 fork 跟踪 DHCP / 多网卡变化（180s 间隔，大幅降低空闲唤醒与 CPU 占用）
     while not stop_event.is_set():
-        stop_event.wait(30.0)
+        stop_event.wait(180.0)
         if stop_event.is_set() or args.bind:
             continue
-        cur_lan = detect_default_lan_ip()
+        cur_lans = set(detect_lan_ipv4s_zero_fork())
         with servers_lock:
             existing_non_loop = [a for a in servers if a != "127.0.0.1"]
-        if cur_lan and cur_lan != "127.0.0.1":
-            for old_ip in existing_non_loop:
-                if old_ip != cur_lan:
-                    unbind_addr(old_ip)
-            bind_addr(cur_lan)
+        for old_ip in existing_non_loop:
+            if old_ip not in cur_lans:
+                unbind_addr(old_ip)
+        for new_ip in cur_lans:
+            bind_addr(new_ip)
 
     with servers_lock:
         for srv in list(servers.values()):
